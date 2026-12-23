@@ -377,9 +377,15 @@ async function runOne(engine, store, entries, cfg, onProgress = () => {}) {
     return { ok: false, mode: `finish-${finish.kind}`, error: `不支持的结束原因：${finish.kind}`, model }
   }
   if (!finished) {
-    emit('line', '馆员工具循环达到上限')
+    emit('line', '本次待整理内容较多，只处理了一部分；其余留在门厅，稍后继续。')
     const remaining = entries.filter((e) => store.findDrawer(e.id)?.where === 'inbox').map((e) => e.id)
-    return { ok: false, mode: 'max-rounds', error: '馆员工具循环达到上限', remaining, model }
+    return {
+      ok: false,
+      mode: 'max-rounds',
+      error: '本次待整理内容较多，只处理了一部分；其余留在门厅，稍后继续。',
+      remaining,
+      model,
+    }
   }
   const remaining = entries.filter((e) => store.findDrawer(e.id)?.where === 'inbox').map((e) => e.id)
   emit(
