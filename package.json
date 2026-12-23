@@ -18,6 +18,7 @@
     "cordis.patch.yml",
     "locale/*.json",
     "icon.svg",
+    "assets",
     "docs",
     "README.md",
     "交付说明.md"
