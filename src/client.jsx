@@ -4,7 +4,6 @@ const NS = 'llm-wiki'
 
 const zh = {
   title: '记忆宫殿',
-  refresh: '刷新',
   compile: '立即编译',
   lint: '体检',
   search: '搜索',
@@ -29,6 +28,11 @@ const zh = {
   toggleCapture: '捕获',
   toggleCompile: '自动编译',
   toggleRecall: '自动召回',
+  toggleIdle: '空闲编译',
+  idleAfterMin: '空闲后(分)',
+  idleAfterMinTitle: '无会话活动多久后判定为空闲（分钟）',
+  idleIntervalMin: '巡检(分)',
+  idleIntervalMinTitle: '空闲巡检间隔（分钟）',
   compileModel: '馆员模型',
   compileModelEmpty: '自动（沿用会话/默认）',
   autoModel: '自动（沿用最近会话 / 默认模型）',
@@ -38,7 +42,7 @@ const zh = {
   noModels: '未读到已配置模型',
   manualModel: '当前手动',
   saveModel: '保存模型',
-  modelSaved: '模型已保存。',
+  configSaved: '配置已保存。',
   pending: '门厅',
   lastCompile: '上次编译',
   never: '从未',
@@ -50,10 +54,16 @@ const zh = {
   loading: '加载中…',
   pageHint: '知识页可编辑（含 frontmatter）；不得出现 [[ 或 ]] 双链写法。',
   compiled: '已请求编译，稍后刷新查看结果。',
+  compileEmpty: '门厅为空，无需编译。',
+  compiling: '正在请求馆员…',
+  compileOutput: '编译输出',
+  compileTimeout: '等待编译超时，已解除按钮锁定；可再次点击重试。',
+  compileBusyHint: '正在编译中，请等待完成或超时后再试。',
   savePage: '保存页面',
   model: '模型',
   lastError: '上次错误',
-  recallBudget: '召回预算（字符）',
+  recallBudget: '召回预算(字)',
+  recallBudgetTitle: '单次召回注入的字符预算',
   saveConfig: '保存配置',
   palaceData: '宫',
   root: '根目录',
@@ -63,7 +73,6 @@ const zh = {
 
 const en = {
   title: 'Memory Palace',
-  refresh: 'Refresh',
   compile: 'Compile now',
   lint: 'Lint',
   search: 'Search',
@@ -88,6 +97,11 @@ const en = {
   toggleCapture: 'Capture',
   toggleCompile: 'Auto compile',
   toggleRecall: 'Auto recall',
+  toggleIdle: 'Idle compile',
+  idleAfterMin: 'Idle (min)',
+  idleAfterMinTitle: 'Minutes without session activity before a sweep counts as idle',
+  idleIntervalMin: 'Check (min)',
+  idleIntervalMinTitle: 'Minutes between idle sweeps',
   compileModel: 'Compiler model',
   compileModelEmpty: 'auto (session / default)',
   autoModel: 'Auto (latest session / default model)',
@@ -97,7 +111,7 @@ const en = {
   noModels: 'No configured models found',
   manualModel: 'Manual current',
   saveModel: 'Save model',
-  modelSaved: 'Model saved.',
+  configSaved: 'Configuration saved.',
   pending: 'Pending',
   lastCompile: 'Last compile',
   never: 'never',
@@ -109,10 +123,16 @@ const en = {
   loading: 'Loading…',
   pageHint: 'Pages are editable (including frontmatter); [[ or ]] is not allowed.',
   compiled: 'Compile requested; refresh shortly for the result.',
+  compileEmpty: 'Door hall is empty; nothing to compile.',
+  compiling: 'Requesting compiler…',
+  compileOutput: 'Compiler output',
+  compileTimeout: 'Compile wait timed out; the button is unlocked again.',
+  compileBusyHint: 'Compiling; wait for completion or timeout.',
   savePage: 'Save page',
   model: 'Model',
   lastError: 'Last error',
-  recallBudget: 'Recall budget (chars)',
+  recallBudget: 'Recall (chars)',
+  recallBudgetTitle: 'Character budget of one recall injection',
   saveConfig: 'Save config',
   palaceData: 'Palace',
   root: 'Root',
@@ -303,7 +323,37 @@ const S = {
   },
   small: { fontSize: 11.5, color: C.sub, wordBreak: 'break-word' },
   row: { display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' },
-  toggle: { display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: 12, cursor: 'pointer' },
+  toggle: { display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: 12, cursor: 'pointer', whiteSpace: 'nowrap' },
+  footer: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: 8,
+    padding: '10px 14px',
+    borderTop: `1px solid ${C.border1}`,
+    background: C.layer1,
+  },
+  footerRow: { display: 'flex', alignItems: 'center', gap: '6px 10px', flexWrap: 'wrap', minWidth: 0 },
+  footerGroup: { display: 'flex', alignItems: 'center', gap: '4px 10px', flexWrap: 'wrap', minWidth: 0 },
+  fieldGroup: { display: 'inline-flex', alignItems: 'center', gap: 4, whiteSpace: 'nowrap', minWidth: 0 },
+  fieldLabel: { fontSize: 11.5, color: C.sub, whiteSpace: 'nowrap' },
+  numInput: { width: 58, minWidth: 46, padding: '4px 6px', fontSize: 12 },
+  compactSelect: { minWidth: 140, maxWidth: 220, flex: '0 1 200px', padding: '4px 6px', fontSize: 12 },
+  footerSep: { width: 1, height: 16, background: C.border1, flex: 'none' },
+  footerGrow: { flex: 1, minWidth: 0 },
+  footerError: { fontSize: 11.5, color: C.error, wordBreak: 'break-word', whiteSpace: 'normal' },
+  footerWarn: { fontSize: 11.5, color: C.warn, wordBreak: 'break-word', whiteSpace: 'normal' },
+  inlineNotice: { fontSize: 11.5, color: C.ok, whiteSpace: 'nowrap' },
+  streamPre: {
+    margin: 0,
+    whiteSpace: 'pre-wrap',
+    wordBreak: 'break-word',
+    fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace',
+    fontSize: 11.5,
+    lineHeight: 1.5,
+    color: C.text,
+    maxHeight: 140,
+    overflow: 'auto',
+  },
   badge: {
     display: 'inline-block',
     padding: '1px 6px',
@@ -313,6 +363,25 @@ const S = {
     color: C.sub,
   },
   issueRow: { padding: '4px 16px', fontSize: 12, borderBottom: `1px solid ${C.border1}` },
+}
+
+// Derived once after S exists (cannot spread S inside its own literal).
+S.numInput = {
+  border: `1px solid ${C.border2}`,
+  background: C.bg,
+  color: C.text,
+  borderRadius: 6,
+  outline: 'none',
+  boxSizing: 'border-box',
+  ...S.numInput,
+}
+S.compactSelect = {
+  border: `1px solid ${C.border2}`,
+  background: C.bg,
+  color: C.text,
+  borderRadius: 6,
+  boxSizing: 'border-box',
+  ...S.compactSelect,
 }
 
 function kindLabel(kind) {
@@ -403,18 +472,41 @@ export function apply(ctx) {
     const [query, setQuery] = React.useState('')
     const [results, setResults] = React.useState(null)
     const [issues, setIssues] = React.useState(null)
+    const [feedback, setFeedback] = React.useState('')
+    const [errorDismissed, setErrorDismissed] = React.useState(false)
+    const [compileView, setCompileView] = React.useState(null)
+    const [compileActive, setCompileActive] = React.useState(false)
     const [error, setError] = React.useState('')
-    const [notice, setNotice] = React.useState('')
+    const [notice, setNotice] = React.useState(null)
     const [busy, setBusy] = React.useState(false)
     const [modelChoice, setModelChoice] = React.useState('')
     const [modelGroups, setModelGroups] = React.useState(null)
     const [modelsError, setModelsError] = React.useState('')
     const [budgetDraft, setBudgetDraft] = React.useState('')
+    const [idleAfterDraft, setIdleAfterDraft] = React.useState('')
+    const [idleIntervalDraft, setIdleIntervalDraft] = React.useState('')
     const selectedRef = React.useRef(palaceId)
+    const compilePollRef = React.useRef(0)
+    const compileUiTimerRef = React.useRef(null)
 
     selectedRef.current = palaceId
 
     const fail = (e) => setError(String(e?.message || e))
+
+    function clearPanel() {
+      setIssues(null)
+      setFeedback('')
+      setErrorDismissed(true)
+      setCompileView(null)
+    }
+
+    React.useEffect(
+      () => () => {
+        compilePollRef.current += 1
+        if (compileUiTimerRef.current) clearTimeout(compileUiTimerRef.current)
+      },
+      [],
+    )
 
     async function refreshOverview() {
       try {
@@ -422,6 +514,8 @@ export function apply(ctx) {
         setOverview(value)
         if (value?.config) {
           setBudgetDraft((prev) => (prev === '' ? String(value.config.recallBudgetChars || '') : prev))
+          setIdleAfterDraft((prev) => (prev === '' ? String(Math.round((value.config.idleCompileDelayMs ?? 600000) / 60000)) : prev))
+          setIdleIntervalDraft((prev) => (prev === '' ? String(Math.round((value.config.idleCompileIntervalMs ?? 300000) / 60000)) : prev))
         }
         return value
       } catch (e) {
@@ -430,6 +524,7 @@ export function apply(ctx) {
     }
 
     async function loadModels() {
+      clearPanel()
       setModelsError('')
       try {
         const value = await api('models')
@@ -477,20 +572,21 @@ export function apply(ctx) {
       setPalaceId(id)
       setDoc(null)
       setDirty(false)
-      setIssues(null)
+      clearPanel()
       setResults(null)
-      setNotice('')
+      setNotice(null)
     }
 
     async function openDoc(palace, address, { skipDirtyGuard = false } = {}) {
       if (!skipDirtyGuard && dirty && !window.confirm(t('discard'))) return
       setError('')
+      clearPanel()
       try {
         const value = await api('open', { palace, address })
         setDoc({ ...value, localAddress: address })
         setDraft(value.content || '')
         setDirty(false)
-        setNotice('')
+        setNotice(null)
         if (palace !== selectedRef.current) {
           setPalaceId(palace)
         }
@@ -503,6 +599,7 @@ export function apply(ctx) {
       if (!doc || !doc.editable) return
       setBusy(true)
       setError('')
+      clearPanel()
       try {
         const value = await api('savePage', {
           palace: palaceId,
@@ -512,7 +609,7 @@ export function apply(ctx) {
         })
         setDoc({ ...doc, content: draft, hash: value.hash })
         setDirty(false)
-        setNotice(t('saved'))
+        setNotice({ text: t('saved'), place: 'doc' })
         await loadTree(palaceId)
         await refreshOverview()
       } catch (e) {
@@ -529,6 +626,7 @@ export function apply(ctx) {
         return
       }
       setError('')
+      clearPanel()
       try {
         const value = await api('search', { palace: palaceId, query: q })
         setResults(value.hits || [])
@@ -538,26 +636,96 @@ export function apply(ctx) {
     }
 
     async function doCompile() {
+      if (compileActive) return
+      const pendingNow = current?.status?.pending || 0
+      if (pendingNow === 0) return
       setError('')
+      clearPanel()
+      const token = ++compilePollRef.current
+      setCompileActive(true)
+      setCompileView({ active: true, lines: [t('compiling')], live: '' })
+      const waitMs = Math.max(
+        120000,
+        Number(overview?.config?.compileTimeoutMs || 60000) *
+          Math.max(1, Number(overview?.config?.compileMaxRounds || 12)) +
+          30000,
+      )
+      compileUiTimerRef.current = setTimeout(() => {
+        compileUiTimerRef.current = null
+        compilePollRef.current += 1
+        setCompileActive(false)
+        setCompileView((prev) =>
+          prev
+            ? { ...prev, active: false, lines: [...(prev.lines || []), t('compileTimeout')], live: '' }
+            : prev,
+        )
+      }, waitMs)
       try {
         const value = await api('compile', { palace: palaceId })
-        setNotice(value.accepted ? t('compiled') : `${t('pending')}: 0`)
-        await refreshOverview()
-        setTimeout(() => {
-          refreshOverview()
-          loadTree(selectedRef.current)
-        }, 1500)
-        setTimeout(() => {
-          refreshOverview()
-          loadTree(selectedRef.current)
-        }, 6000)
+        if (token !== compilePollRef.current) return
+        if (!value.accepted) {
+          if (compileUiTimerRef.current) {
+            clearTimeout(compileUiTimerRef.current)
+            compileUiTimerRef.current = null
+          }
+          setCompileActive(false)
+          setCompileView(null)
+          setFeedback(t('compileEmpty'))
+          return
+        }
+        const baseline = value.status?.lastCompileAt || ''
+        const baselineStart = value.status?.lastStartAt || ''
+        let attempts = 0
+        const poll = async () => {
+          if (token !== compilePollRef.current) return
+          attempts += 1
+          try {
+            const st = await api('compileStatus', { palace: palaceId })
+            if (token !== compilePollRef.current) return
+            setCompileView({
+              active: Boolean(st.inFlight || st.queued),
+              lines: (st.progress || []).map((p) => p.text),
+              live: st.liveText || '',
+            })
+            const changed = Boolean(st.lastCompileAt) && st.lastCompileAt !== baseline
+            const started = Boolean(st.lastStartAt) && st.lastStartAt !== baselineStart
+            const done = !st.inFlight && started && (Boolean(st.lastError) || (st.pending === 0 && changed))
+            if (done) {
+              if (compileUiTimerRef.current) {
+                clearTimeout(compileUiTimerRef.current)
+                compileUiTimerRef.current = null
+              }
+              setCompileActive(false)
+              setCompileView((prev) => ({ ...(prev || { lines: [], live: '' }), active: false }))
+              await refreshOverview()
+              await loadTree(selectedRef.current)
+              return
+            }
+            if (attempts > 5000) {
+              setCompileActive(false)
+              setCompileView((prev) => ({ ...(prev || { lines: [], live: '' }), active: false }))
+              return
+            }
+            setTimeout(poll, 350)
+          } catch (err) {
+            if (token === compilePollRef.current) fail(err)
+          }
+        }
+        setTimeout(poll, 80)
       } catch (e) {
+        if (compileUiTimerRef.current) {
+          clearTimeout(compileUiTimerRef.current)
+          compileUiTimerRef.current = null
+        }
+        setCompileActive(false)
         fail(e)
+        setCompileView(null)
       }
     }
 
     async function doLint() {
       setError('')
+      clearPanel()
       try {
         const value = await api('lint', { palace: palaceId })
         setIssues(value.issues || [])
@@ -569,6 +737,7 @@ export function apply(ctx) {
     async function toggle(key) {
       if (!overview?.config) return
       setError('')
+      clearPanel()
       try {
         await api('updateConfig', { patch: { [key]: !overview.config[key] } })
         await refreshOverview()
@@ -579,6 +748,7 @@ export function apply(ctx) {
 
     async function saveConfig() {
       setError('')
+      clearPanel()
       try {
         const c = overview?.config || {}
         let patch
@@ -595,8 +765,12 @@ export function apply(ctx) {
         }
         const budget = Number(budgetDraft)
         if (Number.isFinite(budget) && budget >= 200) patch.recallBudgetChars = Math.floor(budget)
+        const idleAfter = Number(idleAfterDraft)
+        if (Number.isFinite(idleAfter) && idleAfter >= 0) patch.idleCompileDelayMs = Math.floor(idleAfter * 60000)
+        const idleInterval = Number(idleIntervalDraft)
+        if (Number.isFinite(idleInterval) && idleInterval >= 1) patch.idleCompileIntervalMs = Math.floor(idleInterval * 60000)
         await api('updateConfig', { patch })
-        setNotice(t('modelSaved'))
+        setNotice({ text: t('configSaved'), place: 'config' })
         await refreshOverview()
       } catch (e) {
         fail(e)
@@ -607,6 +781,15 @@ export function apply(ctx) {
     const current = palaces.find((p) => p.id === palaceId) || null
     const config = overview?.config || null
     const status = current?.status || null
+    const showLastError = Boolean(status?.lastError) && !errorDismissed && !issues && !feedback && !compileView
+
+    React.useEffect(() => {
+      if (status?.lastError) {
+        setErrorDismissed(false)
+        setFeedback('')
+      }
+    }, [status?.lastError, status?.lastCompileAt])
+
     const modelGroupsList = modelGroups || []
     const cfgProvider = config?.compileProvider || ''
     const cfgModel = config?.compileModel || ''
@@ -709,25 +892,26 @@ export function apply(ctx) {
               {t('pending')} {status.pending || 0} · {t('lastCompile')} {status.lastCompileAt || t('never')}
             </span>
           )}
-          <button type="button" style={S.btnPrimary} onClick={doCompile}>
+          <button
+            type="button"
+            style={compileActive || (status?.pending || 0) === 0 ? { ...S.btnPrimary, ...S.btnDisabled } : S.btnPrimary}
+            disabled={compileActive || (status?.pending || 0) === 0}
+            title={
+              compileActive
+                ? t('compileBusyHint')
+                : (status?.pending || 0) === 0
+                  ? t('compileEmpty')
+                  : undefined
+            }
+            onClick={doCompile}
+          >
             {t('compile')}
           </button>
           <button type="button" style={S.btn} onClick={doLint}>
             {t('lint')}
           </button>
-          <button
-            type="button"
-            style={S.btn}
-            onClick={() => {
-              refreshOverview()
-              loadTree(palaceId)
-            }}
-          >
-            {t('refresh')}
-          </button>
         </div>
 
-        {notice && <div style={S.notice}>{notice}</div>}
         {error && <div style={S.errorBox}>{t('error')}: {error}</div>}
 
         <div style={S.body}>
@@ -763,15 +947,37 @@ export function apply(ctx) {
           </div>
 
           <div style={S.main}>
-            {issues && (
+            {(issues || feedback || compileView || showLastError) && (
               <div style={{ borderBottom: `1px solid ${C.border1}`, padding: '8px 16px', maxHeight: 180, overflow: 'auto' }}>
-                <div style={S.zoneTitle}>{t('issues')}</div>
-                {issues.length === 0 && <div style={S.small}>{t('noIssues')}</div>}
-                {issues.map((issue, i) => (
-                  <div key={i} style={{ fontSize: 12, color: issue.level === 'error' ? C.error : C.sub }}>
-                    [{issue.level}] {issue.message}
+                {issues && <div style={S.zoneTitle}>{t('issues')}</div>}
+                {feedback && <div style={S.small}>{feedback}</div>}
+                {compileView && (
+                  <div>
+                    <div style={S.zoneTitle}>
+                      {t('compileOutput')}
+                      {compileView.active ? ' …' : ''}
+                    </div>
+                    <pre style={S.streamPre}>
+                      {(compileView.lines || []).join('\n')}
+                      {compileView.live
+                        ? `${(compileView.lines || []).length ? '\n' : ''}${compileView.live}`
+                        : ''}
+                      {compileView.active ? '\n▌' : ''}
+                    </pre>
                   </div>
-                ))}
+                )}
+                {showLastError && (
+                  <div style={{ fontSize: 12, color: C.error, wordBreak: 'break-word' }}>
+                    {t('lastError')}: {status.lastError}
+                  </div>
+                )}
+                {issues && issues.length === 0 && <div style={S.small}>{t('noIssues')}</div>}
+                {issues &&
+                  issues.map((issue, i) => (
+                    <div key={i} style={{ fontSize: 12, color: issue.level === 'error' ? C.error : C.sub }}>
+                      [{issue.level}] {issue.message}
+                    </div>
+                  ))}
               </div>
             )}
             {!doc ? (
@@ -789,6 +995,7 @@ export function apply(ctx) {
                       <button type="button" style={dirty && !busy ? S.btnPrimary : { ...S.btnPrimary, ...S.btnDisabled }} disabled={!dirty || busy} onClick={savePage}>
                         {t('savePage')}
                       </button>
+                      {notice?.place === 'doc' && <span style={S.inlineNotice}>{notice.text}</span>}
                     </>
                   )}
                 </div>
@@ -814,67 +1021,99 @@ export function apply(ctx) {
         </div>
 
         {config && (
-          <div style={{ ...S.topbar, borderTop: `1px solid ${C.border1}`, borderBottom: 'none', background: C.layer1 }}>
-            <label style={S.toggle}>
-              <input type="checkbox" checked={Boolean(config.enabled)} onChange={() => toggle('enabled')} /> {t('toggleMaster')}
-            </label>
-            <label style={S.toggle}>
-              <input type="checkbox" checked={Boolean(config.captureEnabled)} onChange={() => toggle('captureEnabled')} /> {t('toggleCapture')}
-            </label>
-            <label style={S.toggle}>
-              <input type="checkbox" checked={Boolean(config.compileEnabled)} onChange={() => toggle('compileEnabled')} /> {t('toggleCompile')}
-            </label>
-            <label style={S.toggle}>
-              <input type="checkbox" checked={Boolean(config.recallEnabled)} onChange={() => toggle('recallEnabled')} /> {t('toggleRecall')}
-            </label>
-            <span style={S.small}>{t('compileModel')}:</span>
-            <select
-              style={{ ...S.select, minWidth: 220 }}
-              value={modelChoice}
-              onChange={(e) => setModelChoice(e.target.value)}
-            >
-              <option value="">{t('autoModel')}</option>
-              {cfgModel && !cfgProvider && (
-                <option value="__current__">{t('manualModel')}: {cfgModel}</option>
-              )}
-              {cfgProvider && cfgModel && !cfgKnown && (
-                <option value={cfgEncoded}>{t('manualModel')}: {cfgProvider} / {cfgModel}</option>
-              )}
-              {modelGroupsList.map((g) => (
-                <optgroup key={g.id} label={g.name || g.id}>
-                  {(g.models || []).map((m) => (
-                    <option key={`${g.id}:${m.id}`} value={`${g.id}\u0000${m.id}`}>
-                      {m.name && m.name !== m.id ? `${m.name}（${m.id}）` : m.id}
-                    </option>
+          <div style={S.footer}>
+            <div style={S.footerRow}>
+              <div style={S.footerGroup}>
+                <label style={S.toggle}>
+                  <input type="checkbox" checked={Boolean(config.enabled)} onChange={() => toggle('enabled')} /> {t('toggleMaster')}
+                </label>
+                <label style={S.toggle}>
+                  <input type="checkbox" checked={Boolean(config.captureEnabled)} onChange={() => toggle('captureEnabled')} /> {t('toggleCapture')}
+                </label>
+                <label style={S.toggle}>
+                  <input type="checkbox" checked={Boolean(config.compileEnabled)} onChange={() => toggle('compileEnabled')} /> {t('toggleCompile')}
+                </label>
+                <label style={S.toggle}>
+                  <input type="checkbox" checked={Boolean(config.recallEnabled)} onChange={() => toggle('recallEnabled')} /> {t('toggleRecall')}
+                </label>
+                <label style={S.toggle}>
+                  <input type="checkbox" checked={Boolean(config.idleCompileEnabled)} onChange={() => toggle('idleCompileEnabled')} /> {t('toggleIdle')}
+                </label>
+              </div>
+              <span style={S.footerGrow} />
+            </div>
+            <div style={S.footerRow}>
+              <span style={S.fieldGroup}>
+                <span style={S.fieldLabel}>{t('compileModel')}</span>
+                <select
+                  style={S.compactSelect}
+                  value={modelChoice}
+                  onChange={(e) => setModelChoice(e.target.value)}
+                >
+                  <option value="">{t('autoModel')}</option>
+                  {cfgModel && !cfgProvider && (
+                    <option value="__current__">{t('manualModel')}: {cfgModel}</option>
+                  )}
+                  {cfgProvider && cfgModel && !cfgKnown && (
+                    <option value={cfgEncoded}>{t('manualModel')}: {cfgProvider} / {cfgModel}</option>
+                  )}
+                  {modelGroupsList.map((g) => (
+                    <optgroup key={g.id} label={g.name || g.id}>
+                      {(g.models || []).map((m) => (
+                        <option key={`${g.id}:${m.id}`} value={`${g.id}\u0000${m.id}`}>
+                          {m.name && m.name !== m.id ? `${m.name}（${m.id}）` : m.id}
+                        </option>
+                      ))}
+                    </optgroup>
                   ))}
-                </optgroup>
-              ))}
-            </select>
-            <button type="button" style={S.btn} onClick={loadModels}>
-              {t('refreshModels')}
-            </button>
-            {modelGroups === null && <span style={S.small}>{t('modelsLoading')}</span>}
-            {modelGroups && modelGroupsList.length === 0 && !modelsError && (
-              <span style={S.small}>{t('noModels')}</span>
-            )}
-            {modelsError && (
-              <span style={{ ...S.small, color: C.warn }}>
-                {t('modelsError')}: {modelsError}
+                </select>
+                <button type="button" style={S.btn} onClick={loadModels}>
+                  {t('refreshModels')}
+                </button>
               </span>
-            )}
-            <span style={S.small}>{t('recallBudget')}:</span>
-            <input
-              style={{ ...S.input, width: 80, minWidth: 64 }}
-              value={budgetDraft}
-              onChange={(e) => setBudgetDraft(e.target.value)}
-            />
-            <button type="button" style={S.btn} onClick={saveConfig}>
-              {t('saveConfig')}
-            </button>
-            {status?.lastError && (
-              <span style={{ ...S.small, color: C.error }}>
-                {t('lastError')}: {status.lastError}
+              <span style={S.footerSep} />
+              <span style={S.fieldGroup} title={t('recallBudgetTitle')}>
+                <span style={S.fieldLabel}>{t('recallBudget')}</span>
+                <input
+                  style={S.numInput}
+                  value={budgetDraft}
+                  onChange={(e) => setBudgetDraft(e.target.value)}
+                />
               </span>
+              <span style={S.fieldGroup} title={t('idleAfterMinTitle')}>
+                <span style={S.fieldLabel}>{t('idleAfterMin')}</span>
+                <input
+                  style={S.numInput}
+                  value={idleAfterDraft}
+                  onChange={(e) => setIdleAfterDraft(e.target.value)}
+                />
+              </span>
+              <span style={S.fieldGroup} title={t('idleIntervalMinTitle')}>
+                <span style={S.fieldLabel}>{t('idleIntervalMin')}</span>
+                <input
+                  style={S.numInput}
+                  value={idleIntervalDraft}
+                  onChange={(e) => setIdleIntervalDraft(e.target.value)}
+                />
+              </span>
+              <span style={S.footerGrow} />
+              {notice?.place === 'config' && <span style={S.inlineNotice}>{notice.text}</span>}
+              <button type="button" style={S.btnPrimary} onClick={saveConfig}>
+                {t('saveConfig')}
+              </button>
+            </div>
+            {(modelGroups === null || (modelGroups && modelGroupsList.length === 0 && !modelsError) || modelsError) && (
+              <div style={S.footerRow}>
+                {modelGroups === null && <span style={S.small}>{t('modelsLoading')}</span>}
+                {modelGroups && modelGroupsList.length === 0 && !modelsError && (
+                  <span style={S.small}>{t('noModels')}</span>
+                )}
+                {modelsError && (
+                  <span style={S.footerWarn}>
+                    {t('modelsError')}: {modelsError}
+                  </span>
+                )}
+              </div>
             )}
           </div>
         )}

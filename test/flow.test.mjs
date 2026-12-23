@@ -322,3 +322,121 @@ test('compiler: failure keeps drawer in inbox and records error', async () => {
     fs.rmSync(dir, { recursive: true, force: true })
   }
 })
+test('idle compiler: sweeps pending door hall only when idle', async () => {
+  const dir = tmpDir('idle')
+  try {
+    const workdir = path.join(dir, 'proj')
+    fs.mkdirSync(workdir, { recursive: true })
+    const drawerId = 'd-20261218-idle0001-t1'
+    const scripts = [
+      toolCallChunks([
+        { name: 'set_place', args: { address: 'misc', title: '杂项', summary: '一次性记录' } },
+        { name: 'set_place', args: { address: 'misc/chatter', title: '流水账', summary: '只存原文' } },
+        { name: 'file_drawer', args: { drawer: drawerId, wing: 'misc', room: 'chatter' } },
+      ]),
+      toolCallChunks([{ name: 'done', args: { summary: '空闲归档完成' } }]),
+      toolCallChunks([{ name: 'done', args: { summary: 'no-op' } }]),
+    ]
+    const fakeLlm = {
+      stream() {
+        const chunks = scripts.shift() || []
+        return (async function* () {
+          for (const chunk of chunks) yield chunk
+        })()
+      },
+    }
+    let agentsList = [{ status: 'running' }]
+    const ctx = {
+      llm: fakeLlm,
+      get(name) {
+        if (name === 'llm') return fakeLlm
+        if (name === 'agents') return { list: () => agentsList }
+        return undefined
+      },
+    }
+    const engine = new Engine(
+      ctx,
+      rawConfig(dir, {
+        compileDebounceMs: 600000,
+        compileMaxWaitMs: 600000,
+        compileMinPendingChars: 999999,
+        idleCompileEnabled: true,
+        idleCompileDelayMs: 0,
+        idleCompileIntervalMs: 60000,
+      }),
+    )
+    const work = engine.workStore(workdir, { init: true })
+    engine.noteModel(work.root, { provider: 'fake', model: 'fake-model' })
+    work.writeInboxDrawer({
+      id: drawerId,
+      data: { type: 'drawer', id: drawerId, created: new Date().toISOString(), session: 'abcdef12-session', turn: 1 },
+      body: '# 第 1 轮\n\n## 用户\n一次性内容\n',
+    })
+    const compiler = createCompiler(engine)
+    engine.compiler = compiler
+
+    const busy = await compiler.idleSweep()
+    assert.equal(busy.skipped, 'busy')
+    assert.deepEqual(work.listInboxIds(), [drawerId])
+
+    agentsList = [{ status: 'idle' }]
+    const swept = await compiler.idleSweep()
+    assert.equal(swept.triggered, 1)
+    await waitFor(() => work.listInboxIds().length === 0)
+    await waitFor(() => compiler.statusFor(work.root).state === 'idle')
+    const found = work.findDrawer(drawerId)
+    assert.equal(found.where, 'room')
+    assert.equal(found.wing, 'misc')
+    assert.equal(found.room, 'chatter')
+    assert.equal(compiler.statusFor(work.root).lastError, null)
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('idle compiler: recent activity or disabled compile blocks the sweep', async () => {
+  const dir = tmpDir('idle-gate')
+  try {
+    const workdir = path.join(dir, 'proj')
+    fs.mkdirSync(workdir, { recursive: true })
+    const engine = new Engine(
+      fakeCtx({ get: (name) => (name === 'agents' ? { list: () => [] } : undefined) }),
+      rawConfig(dir, {
+        idleCompileEnabled: true,
+        idleCompileDelayMs: 60000,
+        idleCompileIntervalMs: 60000,
+      }),
+    )
+    const work = engine.workStore(workdir, { init: true })
+    work.writeInboxDrawer({
+      id: 'd-20261218-idle0002-t1',
+      data: { type: 'drawer', id: 'd-20261218-idle0002-t1', created: new Date().toISOString() },
+      body: '# 第 1 轮\n\n## 用户\n内容\n',
+    })
+    const compiler = createCompiler(engine)
+    engine.compiler = compiler
+    compiler.noteActivity()
+    const recent = await compiler.idleSweep()
+    assert.equal(recent.skipped, 'recent-activity')
+    assert.equal(work.listInboxIds().length, 1)
+
+    const raw2 = rawConfig(dir, { compileEnabled: false, idleCompileEnabled: true, idleCompileDelayMs: 0 })
+    const engine2 = new Engine(
+      fakeCtx({ get: (name) => (name === 'agents' ? { list: () => [] } : undefined) }),
+      raw2,
+    )
+    const work2 = engine2.workStore(path.join(dir, 'proj2'), { init: true })
+    work2.writeInboxDrawer({
+      id: 'd-20261218-idle0003-t1',
+      data: { type: 'drawer', id: 'd-20261218-idle0003-t1', created: new Date().toISOString() },
+      body: '内容',
+    })
+    const compiler2 = createCompiler(engine2)
+    engine2.compiler = compiler2
+    const disabled = await compiler2.idleSweep()
+    assert.equal(disabled.skipped, 'disabled')
+    assert.equal(work2.listInboxIds().length, 1)
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})

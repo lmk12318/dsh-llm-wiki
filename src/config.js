@@ -91,6 +91,21 @@ export const Config = z
       .default(60000)
       .description('单次 LLM 流调用超时毫秒数。')
       .volatile(),
+    idleCompileEnabled: z
+      .boolean()
+      .default(true)
+      .description('空闲时自动编译：所有会话空闲一段时间后，定时检查并归档门厅里遗留的抽屉。')
+      .volatile(),
+    idleCompileDelayMs: z
+      .number()
+      .default(600000)
+      .description('判定为空闲所需的静默时长（毫秒）：距最近一次会话活动/状态变化超过该值才触发空闲编译。')
+      .volatile(),
+    idleCompileIntervalMs: z
+      .number()
+      .default(300000)
+      .description('空闲巡检间隔（毫秒）：定时任务检查各宫门厅是否有待归档抽屉。')
+      .volatile(),
     recallEnabled: z
       .boolean()
       .default(true)
@@ -147,6 +162,9 @@ export function snapshotConfig(config) {
     compileMaxBatch: num(get('compileMaxBatch'), 8, 1),
     compileMaxInputChars: num(get('compileMaxInputChars'), 24000, 1000),
     compileTimeoutMs: num(get('compileTimeoutMs'), 60000, 1000),
+    idleCompileEnabled: bool(get('idleCompileEnabled'), true),
+    idleCompileDelayMs: num(get('idleCompileDelayMs'), 600000, 0),
+    idleCompileIntervalMs: num(get('idleCompileIntervalMs'), 300000, 1000),
     recallEnabled: bool(get('recallEnabled'), true),
     recallBudgetChars: num(get('recallBudgetChars'), 3000, 200),
     recallMaxRooms: num(get('recallMaxRooms'), 3, 1),

@@ -17,6 +17,9 @@ const CONFIG_KEYS = {
   compileMaxBatch: 'number',
   compileMaxInputChars: 'number',
   compileTimeoutMs: 'number',
+  idleCompileEnabled: 'boolean',
+  idleCompileDelayMs: 'number',
+  idleCompileIntervalMs: 'number',
   recallBudgetChars: 'number',
   recallMaxRooms: 'number',
   pageHistoryLimit: 'number',
@@ -285,6 +288,14 @@ export async function handleApi(engine, method, payload) {
     if (!pending) return { accepted: false, pending: 0, status: engine.compiler?.statusFor(store.root) || null }
     engine.compiler?.trigger(store, { force: true })
     return { accepted: true, pending, status: { ...(engine.compiler?.statusFor(store.root) || {}), pending } }
+  }
+
+  if (method === 'compileStatus') {
+    const palaceId = String(payload?.palace || 'user')
+    const store = await engine.resolvePalaceById(palaceId)
+    if (!store.exists()) throw new Error('这座记忆宫还没有建立')
+    const pending = store.listInboxIds().length
+    return { ...(engine.compiler?.statusFor(store.root) || { state: 'idle' }), pending }
   }
 
   if (method === 'lint') {

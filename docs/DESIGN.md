@@ -346,6 +346,9 @@ work:engineering/dsh-plugins →（插件前端把 RPC 根路径写死，于是�
 | `compileMaxBatch` | `8` | 一批最多抽屉数 | 是 |
 | `compileMaxInputChars` | `24000` | 首批抽屉全文喂给馆员的预算 | 是 |
 | `compileTimeoutMs` | `60000` | 单次 LLM 流超时 | 是 |
+| `idleCompileEnabled` | `true` | 空闲时自动编译的定时任务（所有会话空闲后巡检并归档门厅遗留抽屉） | 是 |
+| `idleCompileDelayMs` | `600000` | 判定空闲所需静默时长（毫秒） | 是 |
+| `idleCompileIntervalMs` | `300000` | 空闲巡检间隔（毫秒） | 是 |
 | `recallEnabled` | `true` | 自动召回 | 是 |
 | `recallBudgetChars` | `3000` | 注入字符预算 | 是 |
 | `recallMaxRooms` | `3` | 注入最多室数 | 是 |
@@ -505,7 +508,8 @@ dsh-llm-wiki/
 
 ### 12.2 已验证
 
-- 测试：`node build.mjs && node --test test/*.test.mjs` → **14/14 通过**（frontmatter/地址/分词评分、存储全套、捕获、召回注入与 ack/去重、馆员工具循环成功与失败两路、面板 API 全部方法与路由围栏、模型目录与馆员模型解析、client bundle 加载/槽位注册/初始渲染 stub）。
+- 测试：`node build.mjs && node --test test/*.test.mjs` → **16/16 通过**（frontmatter/地址/分词评分、存储全套、捕获、召回注入与 ack/去重、馆员工具循环成功与失败两路、空闲编译定时巡检与跳过条件、面板 API 全部方法与路由围栏、模型目录与馆员模型解析、client bundle 加载/槽位注册/初始渲染 stub）。
+- 空闲时自动编译（2026-12-23 追加）：`compile.js` 新增空闲巡检（`idleSweep`/`startIdle`/`noteActivity`），记录会话活动（`session/event`、`agent/pre-step`、`agent/status`）；定时器（默认每 5 分钟）检查所有已知宫，仅当**无 agent 运行**且**距最近活动超过 `idleCompileDelayMs`（默认 10 分钟）**时，对门厅仍有待归档抽屉的宫触发一次绕过字符门槛的编译；仍受 `enabled`/`compileEnabled` 约束并计入失败重试。面板底栏新增「空闲编译」开关与「空闲多久后 / 巡检间隔（分钟）」输入，配置白名单同步更新。
 - 馆员模型可直选已配置模型（2026-12-18 追加）：Host 的 `models` API 通过 `llm.listProviders/listModels` 枚举已配置模型；面板底栏由文本框改为按 provider 分组的 `<select>`（含「自动」），保存写 `compileProvider` + `compileModel`；`resolveModel` 支持显式 provider+model、仅模型 id 自动扫描已配置 provider、手动 `provider/model`、以及无配置时的最近会话/默认模型回退。
 - 运行时 Inspect：`palace_*` 六个工具在请求方 Agent 的工具清单中注册；Client 槽位活跃：`sidebar.panellist`（id `llm-wiki`，order 8）+ `main`（key `llm-wiki`）。
 - 真实会话自动链路（本机 web profile，模型 provider 真实调用）：`session/event` 捕获生成抽屉（如 `d-...-session4-t4/t5/t6`）→ 馆员通过 `ctx.llm.stream` 建翼/室、写页、建廊、归档、写日志；一次 `max-rounds` 未完成时门厅保留，30s 后自动重试完成（`d-...-t5`）。生成内容不含 `[[`。

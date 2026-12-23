@@ -250,16 +250,26 @@ async function executeCompileTool(engine, store, name, args) {
   }
 }
 
-async function runOne(engine, store, entries, cfg) {
+async function runOne(engine, store, entries, cfg, onProgress = () => {}) {
+  const emit = (kind, text) => {
+    try {
+      onProgress({ kind, text })
+    } catch {
+      // progress reporting must never break compilation
+    }
+  }
   const ctx = engine.ctx
   const llm = ctx.llm || ctx.get?.('llm')
   if (!llm || typeof llm.stream !== 'function') {
+    emit('line', '没有可用的 LLM 服务')
     return { ok: false, mode: 'no-llm', error: 'llm 服务不可用' }
   }
   const model = await engine.resolveModel(store.root)
   if (!model) {
+    emit('line', '没有可用模型（请设置 compileModel 或先在会话里使用一次模型）')
     return { ok: false, mode: 'no-model', error: '没有可用模型（请设置 compileModel 或先在会话里使用一次模型）' }
   }
+  emit('line', `开始编译 ${entries.length} 个抽屉（模型 ${model.provider}/${model.model}）`)
   const schemaText = truncate(store.readFile('SCHEMA.md') || '', 9000)
   const system = compilerSystem(store, schemaText)
   const kickoff = createUserMessage({
@@ -272,8 +282,11 @@ async function runOne(engine, store, entries, cfg) {
   let finished = false
 
   for (let round = 1; round <= cfg.compileMaxRounds; round++) {
+    emit('line', `第 ${round} 轮：请求馆员…`)
     const signal = AbortSignal.timeout(cfg.compileTimeoutMs)
     const asm = new BlockAssembler()
+    let liveText = ''
+    const seenTools = new Set()
     try {
       for await (const chunk of llm.stream({
         provider: model.provider,
@@ -285,12 +298,23 @@ async function runOne(engine, store, entries, cfg) {
         purpose: 'llm-wiki-compiler',
       })) {
         asm.push(chunk)
+        if (chunk.type === 'text-delta' && chunk.text) {
+          liveText += chunk.text
+          emit('live', liveText)
+        } else if (chunk.type === 'tool-call-delta' && chunk.name && !seenTools.has(chunk.index)) {
+          seenTools.add(chunk.index)
+          emit('line', `调用工具 ${chunk.name}…`)
+        }
       }
     } catch (err) {
+      emit('live', '')
+      emit('line', `请求失败：${err?.message ?? String(err)}`)
       return { ok: false, mode: 'stream-error', error: err?.message ?? String(err), model }
     }
+    emit('live', '')
     const finish = asm.finish
     if (!finish || finish.kind === 'error' || finish.kind === 'aborted') {
+      emit('line', `请求中止：${finish?.failure?.message || finish?.kind || 'no finish'}`)
       return {
         ok: false,
         mode: `finish-${finish?.kind ?? 'none'}`,
@@ -301,7 +325,10 @@ async function runOne(engine, store, entries, cfg) {
     if (finish.kind === 'tool-calls') {
       messages.push(asm.message({ kind: 'model', provider: model.provider, model: model.model }))
       const calls = asm.blocks().filter((b) => b.type === 'tool-call')
-      if (!calls.length) return { ok: false, mode: 'empty-tool-calls', error: '模型调用了工具但没有给出工具参数', model }
+      if (!calls.length) {
+        emit('line', '模型调用了工具但没有给出参数')
+        return { ok: false, mode: 'empty-tool-calls', error: '模型调用了工具但没有给出工具参数', model }
+      }
       for (const call of calls) {
         let out
         try {
@@ -315,6 +342,8 @@ async function runOne(engine, store, entries, cfg) {
         } catch (err) {
           out = { ok: false, content: `错误：${err?.message ?? String(err)}` }
         }
+        const line = String(out.content ?? '').replace(/\s+/g, ' ').trim()
+        emit('line', `${call.name}：${truncate(line, 220)}`)
         if (call.name === 'done' && out.ok) {
           done = true
           summary = out.summary || ''
@@ -344,13 +373,21 @@ async function runOne(engine, store, entries, cfg) {
       finished = true
       break
     }
+    emit('line', `不支持的结束原因：${finish.kind}`)
     return { ok: false, mode: `finish-${finish.kind}`, error: `不支持的结束原因：${finish.kind}`, model }
   }
   if (!finished) {
+    emit('line', '馆员工具循环达到上限')
     const remaining = entries.filter((e) => store.findDrawer(e.id)?.where === 'inbox').map((e) => e.id)
     return { ok: false, mode: 'max-rounds', error: '馆员工具循环达到上限', remaining, model }
   }
   const remaining = entries.filter((e) => store.findDrawer(e.id)?.where === 'inbox').map((e) => e.id)
+  emit(
+    'line',
+    remaining.length === 0
+      ? `归档完成：${entries.length} 个抽屉${summary ? `；${truncate(summary.replace(/\s+/g, ' '), 300)}` : ''}`
+      : `还有 ${remaining.length} 个抽屉未归档：${remaining.join('、')}`,
+  )
   return {
     ok: remaining.length === 0,
     mode: remaining.length === 0 ? 'done' : 'incomplete',
@@ -364,6 +401,21 @@ async function runOne(engine, store, entries, cfg) {
 
 export function createCompiler(engine) {
   const states = new Map()
+  let idleTimer = null
+  let idleSweeping = false
+  let lastActivityAt = Date.now()
+
+  /** Record user/session activity so the idle scheduler waits for silence. */
+  function noteActivity(now = Date.now()) {
+    lastActivityAt = now
+  }
+
+  function clearIdleTimer() {
+    if (idleTimer) {
+      clearTimeout(idleTimer)
+      idleTimer = null
+    }
+  }
 
   function getState(root) {
     const key = String(root)
@@ -375,12 +427,17 @@ export function createCompiler(engine) {
         rerun: false,
         rerunForce: false,
         forceNext: false,
+        gateBypassNext: false,
+        rerunGateBypass: false,
         failures: 0,
         lastCompileAt: null,
         lastStartAt: null,
         lastError: null,
         lastResult: null,
         model: null,
+        progress: [],
+        progressSeq: 0,
+        liveText: '',
       }
       states.set(key, st)
     }
@@ -394,7 +451,21 @@ export function createCompiler(engine) {
     }
   }
 
-  function schedule(store, { reason = 'auto', delayMs, force = false } = {}) {
+  function recordProgress(root, event) {
+    const st = getState(root)
+    if (!event) return
+    if (event.kind === 'live') {
+      st.liveText = String(event.text ?? '')
+      return
+    }
+    const text = String(event.text ?? '').replace(/\s+/g, ' ').trim()
+    if (!text) return
+    st.progressSeq += 1
+    st.progress.push({ seq: st.progressSeq, at: nowIso(), text })
+    if (st.progress.length > 80) st.progress.splice(0, st.progress.length - 80)
+  }
+
+  function schedule(store, { reason = 'auto', delayMs, force = false, bypassGate = false } = {}) {
     if (!store || !store.exists()) return
     const cfg = engine.cfg()
     if (!cfg.enabled) return
@@ -409,14 +480,16 @@ export function createCompiler(engine) {
     if (st.inFlight) {
       st.rerun = true
       if (force) st.rerunForce = true
+      if (bypassGate) st.rerunGateBypass = true
       return
     }
     if (st.timer) {
-      if (!force && delayMs === undefined) return
+      if (!force && !bypassGate && delayMs === undefined) return
       clearTimer(st)
     }
     const delay = force ? delayMs ?? 0 : delayMs ?? cfg.compileDebounceMs
     if (force) st.forceNext = true
+    if (bypassGate) st.gateBypassNext = true
     st.timer = setTimeout(() => {
       st.timer = null
       tick(store).catch((err) => engine.log('warn', `编译队列异常：${err?.message ?? err}`))
@@ -430,15 +503,18 @@ export function createCompiler(engine) {
     if (!cfg.enabled) return
     const force = st.forceNext
     st.forceNext = false
+    const bypassGate = st.gateBypassNext
+    st.gateBypassNext = false
     if (!cfg.compileEnabled && !force) return
     if (st.inFlight) {
       st.rerun = true
       if (force) st.rerunForce = true
+      if (bypassGate) st.rerunGateBypass = true
       return
     }
     const entries = store.listInboxEntries()
     if (!entries.length) return
-    if (!force) {
+    if (!force && !bypassGate) {
       const totalChars = entries.reduce((sum, e) => sum + String(e.raw ?? '').length, 0)
       const times = entries.map((e) => Date.parse(String(e.data?.created || ''))).filter(Number.isFinite)
       const oldest = times.length ? Math.min(...times) : Date.now()
@@ -451,13 +527,15 @@ export function createCompiler(engine) {
     }
     st.inFlight = true
     st.lastStartAt = nowIso()
+    st.liveText = ''
     const batch = entries.slice(0, cfg.compileMaxBatch)
     let result
     try {
-      result = await runOne(engine, store, batch, cfg)
+      result = await runOne(engine, store, batch, cfg, (event) => recordProgress(store.root, event))
     } catch (err) {
       result = { ok: false, mode: 'exception', error: err?.message ?? String(err) }
     }
+    st.liveText = ''
     st.inFlight = false
     st.lastCompileAt = nowIso()
     st.lastResult = result.mode
@@ -473,6 +551,7 @@ export function createCompiler(engine) {
     } else {
       st.failures += 1
       st.lastError = result.error || `未完成（${result.mode}）`
+      recordProgress(store.root, { kind: 'line', text: `编译未完成：${st.lastError}` })
       if (result.mode === 'no-model') {
         engine.log('warn', `门厅待归档，但没有可用模型（${store.id}）`)
       } else {
@@ -495,10 +574,72 @@ export function createCompiler(engine) {
     }
     if (st.rerun) {
       const ref = st.rerunForce
+      const bypass = st.rerunGateBypass
       st.rerun = false
       st.rerunForce = false
-      schedule(store, { reason: 'rerun', delayMs: 0, force: ref })
+      st.rerunGateBypass = false
+      schedule(store, { reason: 'rerun', delayMs: 0, force: ref, bypassGate: bypass })
     }
+  }
+
+  function anyAgentRunning() {
+    try {
+      const agents = engine.ctx.get?.('agents')
+      if (!agents || typeof agents.list !== 'function') return false
+      const list = agents.list() || []
+      return list.some((agent) => agent?.status === 'running')
+    } catch {
+      return false
+    }
+  }
+
+  /** Periodic idle sweep: when no agent is running and the session has been quiet long enough,
+   *  flush pending door-hall drawers across known palaces. */
+  async function idleSweep() {
+    const cfg = engine.cfg()
+    if (!cfg.enabled || !cfg.compileEnabled || !cfg.idleCompileEnabled) return { skipped: 'disabled' }
+    if (anyAgentRunning()) {
+      noteActivity()
+      return { skipped: 'busy' }
+    }
+    if (Date.now() - lastActivityAt < cfg.idleCompileDelayMs) return { skipped: 'recent-activity' }
+    if (idleSweeping) return { skipped: 'already-sweeping' }
+    idleSweeping = true
+    try {
+      const palaces = await engine.listKnownPalaces({ includeMissing: false })
+      let triggered = 0
+      for (const p of palaces) {
+        if (!p.exists) continue
+        const pending = p.store.listInboxIds().length
+        if (!pending) continue
+        schedule(p.store, { reason: 'idle', delayMs: 0, bypassGate: true })
+        triggered += 1
+      }
+      return { triggered, skipped: triggered ? null : 'empty' }
+    } finally {
+      idleSweeping = false
+    }
+  }
+
+  function armIdleTimer(delay) {
+    clearIdleTimer()
+    const cfg = engine.cfg()
+    if (!cfg.enabled) return
+    const wait = Math.max(1000, Number(delay) || cfg.idleCompileIntervalMs)
+    idleTimer = setTimeout(async () => {
+      idleTimer = null
+      try {
+        await idleSweep()
+      } catch (err) {
+        engine.log('warn', `空闲编译巡检失败：${err?.message ?? err}`)
+      }
+      armIdleTimer(engine.cfg().idleCompileIntervalMs)
+    }, wait)
+    idleTimer.unref?.()
+  }
+
+  function startIdle() {
+    armIdleTimer(engine.cfg().idleCompileIntervalMs)
   }
 
   async function resume() {
@@ -519,12 +660,16 @@ export function createCompiler(engine) {
     return {
       state: st.inFlight ? 'compiling' : st.timer ? 'queued' : st.lastError ? 'error' : 'idle',
       pending: 0,
+      inFlight: st.inFlight,
+      queued: Boolean(st.timer),
       lastCompileAt: st.lastCompileAt,
       lastStartAt: st.lastStartAt,
       lastError: st.lastError,
       lastResult: st.lastResult,
       failures: st.failures,
       model: st.model,
+      progress: st.progress.slice(-60),
+      liveText: st.liveText,
     }
   }
 
@@ -536,7 +681,8 @@ export function createCompiler(engine) {
   function dispose() {
     for (const st of states.values()) clearTimer(st)
     states.clear()
+    clearIdleTimer()
   }
 
-  return { schedule, resume, statusFor, trigger, dispose }
+  return { schedule, resume, statusFor, trigger, dispose, noteActivity, idleSweep, startIdle }
 }

@@ -25,6 +25,7 @@ export function apply(ctx, config) {
   }
 
   ctx.on('session/event', (session, event) => {
+    compiler.noteActivity()
     try {
       recall.observeEvent(session, event)
     } catch {
@@ -54,9 +55,16 @@ export function apply(ctx, config) {
     text: SYSTEM_PROMPT_TEXT,
   })
 
+  ctx.on('agent/status', (payload) => {
+    compiler.noteActivity()
+  })
+
   ctx.on(
     'agent/pre-step',
-    (payload, next) => recall.onPreStep(payload, next),
+    (payload, next) => {
+      compiler.noteActivity()
+      return recall.onPreStep(payload, next)
+    },
     { prepend: true },
   )
 
@@ -71,6 +79,7 @@ export function apply(ctx, config) {
   Promise.resolve()
     .then(() => compiler.resume())
     .catch((err) => engine.log('warn', `启动续跑失败：${err?.message ?? err}`))
+  compiler.startIdle()
 
   console.log('[llm-wiki] activated')
 }

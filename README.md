@@ -52,6 +52,9 @@ LLM Wiki × 记忆宫殿的 DeepSeek Harness 记忆插件：**纯 Markdown** 的
 | `compileMaxBatch` | 8 | 一次处理抽屉数 |
 | `compileMaxInputChars` | 24000 | 首批抽屉全文预算 |
 | `compileTimeoutMs` | 60000 | 单次 LLM 流超时 |
+| `idleCompileEnabled` | true | 空闲时自动编译的定时任务 |
+| `idleCompileDelayMs` | 600000 | 判定空闲所需静默时长（毫秒） |
+| `idleCompileIntervalMs` | 300000 | 空闲巡检间隔（毫秒） |
 | `recallEnabled` | true | 自动召回 |
 | `recallBudgetChars` | 3000 | 召回注入字符预算 |
 | `recallMaxRooms` | 3 | 最多注入室数 |
@@ -70,7 +73,7 @@ node --test test/*.test.mjs
 ## 开发与精度说明
 
 - 目标运行时：DSH 0.3.0-rc.4（web profile）。`engines.dsh` 为 `^0.3.0-rc.4`。
-- 验证状态（2026-12-18）：`node build.mjs && node --test test/*.test.mjs` 14/14 通过；已安装到 web profile，真实会话的捕获→馆员编译→建室/写页/建廊/归档/日志链路与 `<llm-wiki-recall>` 注入实测通过；`dsh-prime-memory` 已停用并卸载（旧数据保留）。面板真实浏览器渲染与门户子路径尚待人工确认（本机无 Chrome，见 `交付说明.md`）。
+- 验证状态（2026-12-23）：`node build.mjs && node --test test/*.test.mjs` 16/16 通过；已安装到 web profile，真实会话的捕获→馆员编译→建室/写页/建廊/归档/日志链路与 `<llm-wiki-recall>` 注入实测通过；`dsh-prime-memory` 已停用并卸载（旧数据保留）。面板真实浏览器渲染与门户子路径尚待人工确认（本机无 Chrome，见 `交付说明.md`）。新增空闲时自动编译定时任务（默认空闲 10 分钟后、每 5 分钟巡检一次）。
 - 位置即关系：页内不写 `[[`/`]]`；`palace_lint` 会检查残留。
 - 单主机假设：同一工作区被两个 DSH 进程同时写时不保证跨进程互斥（仅进程内队列锁）。
 - 自动编译会把抽屉原文发送给所配模型服务；可关闭 `compileEnabled` 或指定 `compileModel`。
