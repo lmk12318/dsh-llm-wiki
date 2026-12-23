@@ -1,0 +1,49 @@
+{
+  "name": "@lmk/dsh-llm-wiki",
+  "version": "0.1.0",
+  "private": true,
+  "description": "LLM Wiki × 记忆宫殿：纯 Markdown 的持久智能体记忆插件。翼—廊—室—抽屉的位置关系取代 [[双链]]；自动捕获原文抽屉、馆员异步编译知识页、每条新用户输入首步自动召回；含 Web 面板。",
+  "license": "MIT",
+  "type": "module",
+  "main": "./lib/index.js",
+  "exports": {
+    ".": "./lib/index.js",
+    "./client": "./lib/client.js",
+    "./package.json": "./package.json",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "lib",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "icon.svg",
+    "docs",
+    "README.md",
+    "交付说明.md"
+  ],
+  "scripts": {
+    "build": "node build.mjs",
+    "test": "node --test test/*.test.mjs"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-renderer",
+        "@deepseek-ai/dsh-client-ui-layout",
+        "@deepseek-ai/dsh-client-locale"
+      ]
+    }
+  },
+  "engines": {
+    "dsh": "^0.3.0-rc.4",
+    "node": ">=22.16"
+  },
+  "devDependencies": {
+    "esbuild": "^0.25.9"
+  }
+}

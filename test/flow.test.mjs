@@ -1,0 +1,324 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { createUserMessage } from '@deepseek-ai/dsh-llm'
+import { Engine } from '../src/engine.js'
+import { createCapture } from '../src/capture.js'
+import { createCompiler } from '../src/compile.js'
+import { createRecall } from '../src/recall.js'
+
+function tmpDir(name) {
+  return fs.mkdtempSync(path.join(os.tmpdir(), `llm-wiki-flow-${name}-`))
+}
+
+function rawConfig(dir, extra = {}) {
+  return {
+    enabled: true,
+    userRoot: path.join(dir, 'palace'),
+    workspaceDirName: '.dsh-llm-wiki',
+    captureEnabled: true,
+    captureMaxToolResultChars: 20,
+    compileEnabled: true,
+    compileDebounceMs: 5,
+    compileMaxWaitMs: 1000,
+    compileMinPendingChars: 5,
+    compileModel: '',
+    compileMaxRounds: 5,
+    compileMaxBatch: 4,
+    compileMaxInputChars: 20000,
+    compileTimeoutMs: 3000,
+    recallEnabled: true,
+    recallBudgetChars: 2000,
+    recallMaxRooms: 3,
+    pageHistoryLimit: 3,
+    ...extra,
+  }
+}
+
+function fakeCtx(extra = {}) {
+  return { get: () => undefined, ...extra }
+}
+
+test('capture: turn events become a verbatim drawer and schedule compile', async () => {
+  const dir = tmpDir('capture')
+  try {
+    const workdir = path.join(dir, 'proj')
+    fs.mkdirSync(workdir, { recursive: true })
+    const engine = new Engine(fakeCtx(), rawConfig(dir, { compileEnabled: false }))
+    const scheduled = []
+    engine.compiler = { schedule: (store, opts) => scheduled.push({ store, opts }) }
+    const capture = createCapture(engine)
+    const session = {
+      id: 'abcdef1234567890',
+      header: { cwd: workdir },
+      requestHeader: () => ({ config: { provider: 'p', model: 'm' } }),
+    }
+    capture.handle(session, { type: 'turn/start', seq: 1, data: { turn: 1 } })
+    capture.handle(session, {
+      type: 'user/message',
+      seq: 2,
+      data: { source: { kind: 'plugin:llm-wiki' }, content: [{ type: 'text', text: '注入块不该被捕获' }] },
+    })
+    capture.handle(session, {
+      type: 'user/message',
+      seq: 3,
+      data: { source: { kind: 'user' }, content: [{ type: 'text', text: '以后回答先给结论' }] },
+    })
+    capture.handle(session, {
+      type: 'assistant/message',
+      seq: 4,
+      data: { message: { content: [{ type: 'text', text: '好的。' }] } },
+    })
+    capture.handle(session, { type: 'tool/call', seq: 5, data: { name: 'bash', arguments: '{"command":"echo hi"}' } })
+    capture.handle(session, {
+      type: 'tool/result',
+      seq: 6,
+      data: { message: { content: [{ type: 'text', text: 'x'.repeat(50) }] } },
+    })
+    capture.handle(session, { type: 'turn/end', seq: 7, data: { turn: 1, reason: { kind: 'completed' } } })
+
+    await new Promise((resolve) => setTimeout(resolve, 80))
+    const store = engine.workStore(workdir)
+    const inbox = store.listInboxEntries()
+    assert.equal(inbox.length, 1)
+    const raw = inbox[0].raw
+    assert.match(raw, /以后回答先给结论/)
+    assert.match(raw, /好的。/)
+    assert.doesNotMatch(raw, /注入块不该被捕获/)
+    assert.match(raw, /已截断，全文见会话 abcdef1234567890 seq=6/)
+    assert.equal(inbox[0].data.turn, 1)
+    assert.equal(inbox[0].data.reason, 'completed')
+    assert.equal(scheduled.length, 1)
+    assert.equal(scheduled[0].opts.reason, 'turn')
+    assert.equal(engine.fallbackModels.get(path.resolve(store.root)).model, 'm')
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('recall: injects once for a new user message and acks on commit', async () => {
+  const dir = tmpDir('recall')
+  try {
+    const engine = new Engine(fakeCtx(), rawConfig(dir, { compileEnabled: false }))
+    const user = engine.userStore({ init: true })
+    user.writeInboxDrawer({
+      id: 'd-20261218-abcd1234-t1',
+      data: { type: 'drawer', id: 'd-20261218-abcd1234-t1', created: new Date().toISOString() },
+      body: '# 第 1 轮\n\n## 用户\n以后回答先给结论\n',
+    })
+    user.setPlace({ wing: 'prefs', title: '偏好', summary: '个人偏好' })
+    user.setPlace({
+      wing: 'prefs',
+      room: 'answer',
+      title: '回答风格',
+      summary: '用户希望回答结论先行',
+      keywords: ['回答', '结论'],
+      cues: ['若你在想怎么回话，这里放着答案。'],
+    })
+    user.moveDrawerToRoom('d-20261218-abcd1234-t1', 'prefs', 'answer')
+    user.writePage({
+      wing: 'prefs',
+      room: 'answer',
+      page: 'style',
+      title: '回答风格',
+      markdown: '# 回答风格\n\n结论先行，再给理由。\n',
+      sources: ['d-20261218-abcd1234-t1'],
+      keywords: ['回答', '结论'],
+      historyLimit: 3,
+    })
+    const recall = createRecall(engine)
+    const session = {
+      id: 'sess-recall-1',
+      header: { cwd: path.join(dir, 'no-such-workdir') },
+      seq: 0,
+      snapshotEvents: () => [],
+    }
+    const userMsg = createUserMessage({
+      content: [{ type: 'text', text: '以后回答问题想先看结论' }],
+      source: { kind: 'user' },
+    })
+    const payload = { agent: { session }, signal: { aborted: false } }
+    const next = async () => ({ kind: 'enter', messages: [userMsg] })
+    const first = await recall.onPreStep(payload, next)
+    assert.equal(first.kind, 'enter')
+    assert.equal(first.messages.length, 2)
+    assert.equal(first.messages[1].id, userMsg.id)
+    assert.equal(first.messages[0].source.kind, 'plugin:llm-wiki')
+    assert.match(first.messages[0].content[0].text, /<llm-wiki-recall>/)
+    assert.match(first.messages[0].content[0].text, /回答风格/)
+    assert.ok(first.messages[0].content[0].text.length <= 2200)
+    assert.equal(first.messages[0].source.form, 'recall')
+
+    const second = await recall.onPreStep(payload, async () => ({ kind: 'enter', messages: [userMsg] }))
+    assert.equal(second.messages.length, 1, 'same user message must not be injected twice')
+
+    recall.observeEvent(session, {
+      type: 'user/message',
+      data: { id: first.messages[0].id, source: { kind: 'plugin:llm-wiki' }, content: [] },
+    })
+    const third = await recall.onPreStep(payload, async () => ({ kind: 'enter', messages: [userMsg] }))
+    assert.equal(third.messages.length, 1, 'acked user message stays skipped')
+
+    const unrelated = createUserMessage({
+      content: [{ type: 'text', text: '今天天气如何' }],
+      source: { kind: 'user' },
+    })
+    const fourth = await recall.onPreStep(payload, async () => ({ kind: 'enter', messages: [unrelated] }))
+    assert.equal(fourth.messages.length, 1, 'no matching memory should mean no injection')
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+function toolCallChunks(calls, startIndex = 0) {
+  const chunks = []
+  calls.forEach((call, i) => {
+    const index = startIndex + i
+    const id = call.id || `call-${index}`
+    const args = JSON.stringify(call.args ?? {})
+    chunks.push({ type: 'block-start', index, blockType: 'tool-call' })
+    chunks.push({ type: 'tool-call-delta', index, id, name: call.name, argumentsDelta: args })
+    chunks.push({ type: 'block-end', index, block: { type: 'tool-call', id, name: call.name, arguments: args } })
+  })
+  chunks.push({ type: 'finish', reason: { kind: 'tool-calls' } })
+  return chunks
+}
+
+async function waitFor(predicate, timeoutMs = 4000) {
+  const start = Date.now()
+  while (Date.now() - start < timeoutMs) {
+    if (predicate()) return
+    await new Promise((resolve) => setTimeout(resolve, 15))
+  }
+  throw new Error('waitFor timeout')
+}
+
+test('compiler: tool loop files drawer, writes page and corridor, logs, done', async () => {
+  const dir = tmpDir('compile')
+  try {
+    const workdir = path.join(dir, 'proj')
+    fs.mkdirSync(workdir, { recursive: true })
+    const drawerId = 'd-20261218-abcdef12-t1'
+    const scripts = [
+      toolCallChunks([
+        { name: 'set_place', args: { address: 'prefs', title: '偏好', summary: '个人偏好' } },
+        {
+          name: 'set_place',
+          args: {
+            address: 'prefs/answer',
+            title: '回答风格',
+            summary: '用户希望回答结论先行',
+            keywords: ['回答', '结论'],
+            cues: ['若你在想怎么回话，这里放着答案。'],
+          },
+        },
+        { name: 'set_place', args: { address: 'prefs/tools', title: '工具', summary: '工具偏好' } },
+        { name: 'file_drawer', args: { drawer: drawerId, wing: 'prefs', room: 'answer' } },
+        {
+          name: 'put_corridor',
+          args: {
+            slug: 'answer-tools',
+            title: '从回答到工具',
+            rooms: ['prefs/answer', 'prefs/tools'],
+            notes: ['先谈回答', '再谈工具'],
+          },
+        },
+        {
+          name: 'write_page',
+          args: {
+            address: 'prefs/answer/style',
+            markdown: `# 回答风格\n\n结论先行，再给理由。\n\n佐证：${drawerId}`,
+            sources: [drawerId],
+            keywords: ['回答', '结论'],
+          },
+        },
+      ]),
+      toolCallChunks([{ name: 'done', args: { summary: '已归档 1 个抽屉并写 1 页' } }]),
+      toolCallChunks([{ name: 'done', args: { summary: 'no-op' } }]),
+    ]
+    const calls = []
+    const fakeLlm = {
+      stream(options) {
+        calls.push(options)
+        const chunks = scripts.shift() || []
+        return (async function* () {
+          for (const chunk of chunks) yield chunk
+        })()
+      },
+    }
+    const ctx = fakeCtx({ llm: fakeLlm })
+    const engine = new Engine(ctx, rawConfig(dir))
+    const work = engine.workStore(workdir, { init: true })
+    engine.noteModel(work.root, { provider: 'fake', model: 'fake-model' })
+    work.writeInboxDrawer({
+      id: drawerId,
+      data: { type: 'drawer', id: drawerId, created: new Date().toISOString(), session: 'abcdef12-session', turn: 1 },
+      body: '# 第 1 轮\n\n## 用户\n以后回答先给结论\n',
+    })
+    const compiler = createCompiler(engine)
+    engine.compiler = compiler
+    compiler.trigger(work, { force: true })
+    await waitFor(() => work.listInboxIds().length === 0 && calls.length >= 2)
+    await waitFor(() => compiler.statusFor(work.root).state === 'idle')
+
+    assert.equal(calls.length, 2)
+    assert.ok(calls[0].tools.some((tool) => tool.name === 'file_drawer'))
+    assert.ok(calls[0].tools.some((tool) => tool.name === 'done'))
+    assert.equal(calls[0].provider, 'fake')
+    assert.equal(calls[0].model, 'fake-model')
+
+    const found = work.findDrawer(drawerId)
+    assert.equal(found.where, 'room')
+    assert.equal(found.wing, 'prefs')
+    assert.equal(found.room, 'answer')
+    const page = work.readPage('prefs', 'answer', 'style')
+    assert.ok(page)
+    assert.match(page.raw, new RegExp(drawerId))
+    assert.ok(!/\[\[|\]\]/.test(page.raw))
+    assert.ok(work.listCorridorDocs().some((c) => c.slug === 'answer-tools'))
+    const door = work.readFile('wings/prefs/rooms/answer/_room.md')
+    assert.match(door, /回答风格/)
+    assert.match(door, /从回答到工具/)
+    assert.match(work.readFile(`log/${new Date().toISOString().slice(0, 7)}.md`), /馆员归档完成/)
+    const status = compiler.statusFor(work.root)
+    assert.equal(status.lastError, null)
+    assert.equal(status.lastResult, 'done')
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('compiler: failure keeps drawer in inbox and records error', async () => {
+  const dir = tmpDir('compile-fail')
+  try {
+    const workdir = path.join(dir, 'proj')
+    fs.mkdirSync(workdir, { recursive: true })
+    const fakeLlm = {
+      stream() {
+        return (async function* () {
+          yield { type: 'finish', reason: { kind: 'error', failure: { message: 'boom', code: 'E_TEST' } } }
+        })()
+      },
+    }
+    const engine = new Engine(fakeCtx({ llm: fakeLlm }), rawConfig(dir))
+    const work = engine.workStore(workdir, { init: true })
+    engine.noteModel(work.root, { provider: 'fake', model: 'fake-model' })
+    work.writeInboxDrawer({
+      id: 'd-20261218-abcdef12-t1',
+      data: { type: 'drawer', id: 'd-20261218-abcdef12-t1', created: new Date().toISOString() },
+      body: '# 第 1 轮\n\n## 用户\n内容\n',
+    })
+    const compiler = createCompiler(engine)
+    engine.compiler = compiler
+    compiler.trigger(work, { force: true })
+    await waitFor(() => compiler.statusFor(work.root).lastResult !== null)
+    assert.equal(work.listInboxIds().length, 1)
+    const status = compiler.statusFor(work.root)
+    assert.ok(status.lastError)
+    assert.equal(status.lastResult, 'finish-error')
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})

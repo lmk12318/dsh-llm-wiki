@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="Memory Palace">
+  <rect x="4" y="4" width="56" height="56" rx="14" fill="#1f2a44"/>
+  <path d="M12 50h40" stroke="#f1d9a8" stroke-width="2.4" stroke-linecap="round"/>
+  <path d="M15 50V26L32 13l17 13v24" fill="none" stroke="#f1d9a8" stroke-width="2.6" stroke-linejoin="round"/>
+  <path d="M25 50V36h14v14" fill="none" stroke="#9fc5ff" stroke-width="2.4" stroke-linejoin="round"/>
+  <path d="M20 30h3M28 30h3M36 30h3M44 30h3" stroke="#f1d9a8" stroke-width="2" stroke-linecap="round"/>
+  <path d="M20 40h3M20 45h3" stroke="#9fc5ff" stroke-width="2" stroke-linecap="round"/>
+</svg>

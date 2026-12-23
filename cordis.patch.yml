@@ -1,0 +1,4 @@
+- insert:
+    - id: llm-wiki
+      name: '@lmk/dsh-llm-wiki'
+      config: {}

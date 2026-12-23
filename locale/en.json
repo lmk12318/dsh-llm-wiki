@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Memory Palace · LLM Wiki",
+    "description": "Persistent LLM-Wiki-style memory in plain Markdown: wings, corridors, rooms and verbatim drawers replace [[backlinks]]. Captures each turn, compiles wiki pages asynchronously, recalls before every new user message, and ships a browsable editor panel.",
+    "detail": "docs/DETAIL.md"
+  }
+}

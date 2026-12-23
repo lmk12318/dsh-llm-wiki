@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "记忆宫殿 · LLM Wiki",
+    "description": "LLM Wiki 式持久记忆：纯 Markdown、以翼—廊—室—抽屉的位置关系取代 [[双链]]；自动捕获原文抽屉、馆员异步编译知识页、每条新用户输入首步自动召回，并带浏览/搜索/编辑面板。",
+    "detail": "docs/DETAIL.md"
+  }
+}
