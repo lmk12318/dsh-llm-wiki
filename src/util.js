@@ -31,11 +31,54 @@ export function readText(file, fallback = '') {
   }
 }
 
+/** Read only the first `maxBytes` of a text file (enough for frontmatter metadata). */
+export function readHeadText(file, maxBytes = 65536) {
+  let fd
+  try {
+    fd = fs.openSync(file, 'r')
+    const buf = Buffer.alloc(maxBytes)
+    let total = 0
+    while (total < maxBytes) {
+      const n = fs.readSync(fd, buf, total, maxBytes - total, total)
+      if (!n) break
+      total += n
+    }
+    return buf.toString('utf8', 0, total)
+  } catch {
+    return ''
+  } finally {
+    if (fd !== undefined) {
+      try {
+        fs.closeSync(fd)
+      } catch {
+        // ignore
+      }
+    }
+  }
+}
+
+/** A validation error that should surface as HTTP 400. */
+export function badRequest(message) {
+  const err = new Error(message)
+  err.code = 'bad-request'
+  err.status = 400
+  return err
+}
+
 export function writeTextAtomic(file, text) {
   ensureDir(path.dirname(file))
   const tmp = `${file}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`
-  fs.writeFileSync(tmp, text, 'utf8')
-  fs.renameSync(tmp, file)
+  try {
+    fs.writeFileSync(tmp, text, 'utf8')
+    fs.renameSync(tmp, file)
+  } catch (err) {
+    try {
+      fs.unlinkSync(tmp)
+    } catch {
+      // best-effort cleanup; the original error matters more
+    }
+    throw err
+  }
 }
 
 export function removeFile(file) {
@@ -139,7 +182,9 @@ export function safeFileStamp(d = new Date()) {
 
 /**
  * Parse a Markdown file with a restricted YAML-like frontmatter.
- * Only simple scalar keys and inline JSON arrays / block "- item" lists are supported.
+ * Supported: simple scalar keys, JSON flow arrays (`["a"]`), single-quoted flow
+ * arrays (`['a', 'b']`), and block "- item" lists (with or without indentation).
+ * Malformed flow arrays throw instead of being silently coerced to strings/[].
  */
 export function parseMarkdown(text) {
   const raw = String(text ?? '')
@@ -149,7 +194,7 @@ export function parseMarkdown(text) {
   let listKey = null
   for (const line of match[1].split(/\r?\n/)) {
     if (!line.trim()) continue
-    const item = /^\s+-\s+(.*)$/.exec(line)
+    const item = /^\s*-\s+(.*)$/.exec(line)
     if (item && listKey) {
       if (!Array.isArray(data[listKey])) data[listKey] = []
       data[listKey].push(parseScalar(item[1]))
@@ -173,14 +218,85 @@ export function parseMarkdown(text) {
   return { data, body: raw.slice(match[0].length) }
 }
 
+function parseQuotedString(s, quote) {
+  if (quote === '"') return JSON.parse(s)
+  // YAML single-quoted scalar: '' escapes a single quote.
+  const inner = s.slice(1, -1).replace(/''/g, "'")
+  return inner
+}
+
+function parseFlowArray(s) {
+  const trimmed = s.trim()
+  if (!trimmed.startsWith('[') || !trimmed.endsWith(']')) {
+    throw new Error(`无法解析 frontmatter 数组：${s.slice(0, 80)}`)
+  }
+  // Fast path: standard JSON (what serializeMarkdown writes).
+  try {
+    const parsed = JSON.parse(trimmed)
+    if (Array.isArray(parsed)) return parsed
+  } catch {
+    // fall through to YAML flow parsing
+  }
+  const inner = trimmed.slice(1, -1).trim()
+  if (inner === '') return []
+  const items = []
+  let cur = ''
+  let quote = null
+  let depth = 0
+  for (let i = 0; i < inner.length; i++) {
+    const ch = inner[i]
+    if (quote) {
+      cur += ch
+      if (ch === quote) {
+        if (quote === "'" && inner[i + 1] === "'") {
+          cur += inner[++i]
+        } else {
+          quote = null
+        }
+      }
+      continue
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch
+      cur += ch
+      continue
+    }
+    if (ch === '[' || ch === '{') depth += 1
+    else if (ch === ']' || ch === '}') depth -= 1
+    if (ch === ',' && depth === 0) {
+      items.push(parseScalar(cur))
+      cur = ''
+      continue
+    }
+    cur += ch
+  }
+  if (quote !== null || depth !== 0) {
+    throw new Error(`无法解析 frontmatter 数组：${s.slice(0, 80)}`)
+  }
+  if (cur.trim() !== '') items.push(parseScalar(cur))
+  return items
+}
+
 function parseScalar(raw) {
   const s = String(raw).trim()
-  if (s.startsWith('[') || s.startsWith('{') || s.startsWith('"')) {
+  if (s === '') return ''
+  if (s.startsWith('[')) return parseFlowArray(s)
+  if (s.startsWith('{')) {
     try {
       return JSON.parse(s)
     } catch {
-      return s
+      throw new Error(`无法解析 frontmatter 对象：${s.slice(0, 80)}`)
     }
+  }
+  if (s.startsWith('"') && s.endsWith('"') && s.length >= 2) {
+    try {
+      return JSON.parse(s)
+    } catch {
+      throw new Error(`无法解析 frontmatter 字符串：${s.slice(0, 80)}`)
+    }
+  }
+  if (s.startsWith("'") && s.endsWith("'") && s.length >= 2) {
+    return parseQuotedString(s, "'")
   }
   if (s === 'true') return true
   if (s === 'false') return false
@@ -220,8 +336,12 @@ export function textLength(value) {
 
 export function truncate(text, maxChars, marker = '…（已截断）') {
   const s = String(text ?? '')
-  if (s.length <= maxChars) return s
-  return s.slice(0, Math.max(0, maxChars - marker.length)) + marker
+  const n = Number(maxChars)
+  const max = Number.isFinite(n) ? Math.max(0, Math.floor(n)) : 0
+  if (s.length <= max) return s
+  if (max === 0) return ''
+  if (max < marker.length) return marker.slice(0, max)
+  return s.slice(0, max - marker.length) + marker
 }
 
 /**
@@ -247,6 +367,13 @@ export function blocksText(content) {
 }
 
 export function asArray(value, map = (x) => String(x)) {
+  if (value === null || value === undefined) return []
+  // A manual YAML edit may write a single scalar where a list is expected; keep it
+  // as a one-item list instead of silently dropping it.
+  if (typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean') {
+    const s = String(value)
+    return s === '' ? [] : [map(s)]
+  }
   if (!Array.isArray(value)) return []
   return value.filter((item) => item !== null && item !== undefined).map(map)
 }

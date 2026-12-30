@@ -1,6 +1,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import os from 'node:os'
+import { AsyncLocalStorage } from 'node:async_hooks'
 import {
   compactDate,
   dateHeading,
@@ -18,13 +19,37 @@ import {
   truncate,
   writeTextAtomic,
   asArray,
+  badRequest,
 } from './util.js'
 import { PLUGIN_NAME, snapshotConfig } from './config.js'
 import { parseAddress } from './address.js'
 import { searchDocs, snippet, tokenize } from './search.js'
 import { PalaceStore } from './store.js'
+import {
+  DEFAULT_PROFILE_ADDRESS,
+  PROFILE_PAGE_MAX_CHARS,
+  PROFILE_PAGE_TITLE,
+  USER_PROFILE_NOTE_MAX_CHARS,
+  buildProfileSourceBody,
+  mergeProfile,
+  normalizeProfileAddress,
+  profileSourceDrawerId,
+} from './user-profile.js'
 
 const DRAWER_ID_RE = /d-\d{8}-[a-z0-9]{1,16}-t\d+|m-\d{8}-[a-z0-9]{4,12}|p-[a-z0-9-]+/g
+
+/** Validate an explicit userRoot setting; '' (default palace dir) is allowed. */
+export function validateUserRoot(value) {
+  if (typeof value !== 'string') return 'userRoot 必须是字符串'
+  const raw = value.trim()
+  if (!raw) return null
+  const expanded = expandHome(raw)
+  if (!path.isAbsolute(expanded)) return 'userRoot 必须是绝对路径或以 ~/ 开头的路径（留空使用默认目录）'
+  const resolved = path.resolve(expanded)
+  if (resolved === path.parse(resolved).root) return 'userRoot 不能是文件系统根目录'
+  if (resolved === path.resolve(os.homedir())) return 'userRoot 不能直接指向家目录根，请使用专用子目录（如 ~/.dsh/llm-wiki）'
+  return null
+}
 
 function canonicalCwd(cwd) {
   const abs = path.resolve(cwd)
@@ -35,12 +60,43 @@ function canonicalCwd(cwd) {
   }
 }
 
+/** Resolve a workspace's main directory across DSH registry versions. */
+function workspaceMainDirectory(registry, ws) {
+  if (!ws) return null
+  const candidates = []
+  if (typeof ws.defaultEnvironmentId === 'string' && ws.defaultEnvironmentId) {
+    try {
+      const environments = registry?.environments
+      if (environments && typeof environments.mainDirectory === 'function') {
+        candidates.push(environments.mainDirectory(ws.defaultEnvironmentId))
+      } else if (environments && typeof environments.get === 'function') {
+        const env = environments.get(ws.defaultEnvironmentId)
+        const resources = env?.resources
+        candidates.push(
+          Array.isArray(resources)
+            ? (resources.find((r) => r?.kind === 'dir' && typeof r.path === 'string')?.path ?? resources[0]?.path)
+            : undefined,
+        )
+      }
+    } catch {
+      // Missing or unavailable environment: skip this workspace.
+    }
+  }
+  // Older hosts exposed the directory directly on the workspace entity.
+  if (typeof ws.path === 'string' && ws.path) candidates.push(ws.path)
+  for (const candidate of candidates) {
+    if (typeof candidate === 'string' && candidate.trim()) return candidate
+  }
+  return null
+}
+
 export class Engine {
   constructor(ctx, rawConfig) {
     this.ctx = ctx
     this.rawConfig = rawConfig
-    this.stores = new Map() // root → PalaceStore
+    this.stores = new Map() // `${kind}:${resolvedRoot}` → PalaceStore
     this.locks = new Map()
+    this.lockContext = new AsyncLocalStorage() // Set<resolved root> held by this async chain
     this.fallbackModels = new Map() // root → {provider, model}
     this.compiler = null
     this.recall = null
@@ -62,22 +118,42 @@ export class Engine {
 
   userRoot() {
     const c = this.cfg()
-    if (c.userRoot && c.userRoot.trim()) return path.resolve(expandHome(c.userRoot.trim()))
+    if (c.userRoot && c.userRoot.trim()) {
+      const err = validateUserRoot(c.userRoot)
+      if (err) throw new Error(err)
+      return path.resolve(expandHome(c.userRoot.trim()))
+    }
     return path.join(this.dshHome(), 'llm-wiki')
   }
 
   workRoot(cwd) {
-    return path.join(canonicalCwd(cwd), this.cfg().workspaceDirName)
+    const base = canonicalCwd(cwd)
+    const root = path.resolve(base, this.cfg().workspaceDirName)
+    // Defense in depth: the resolved palace root must stay directly inside cwd.
+    const prefix = base.endsWith(path.sep) ? base : base + path.sep
+    if (root === base || !root.startsWith(prefix)) {
+      throw new Error(`工作区宫目录非法（越出工作区）：${this.cfg().workspaceDirName}`)
+    }
+    return root
   }
 
   _store(root, kind, id, title) {
-    const key = path.resolve(root)
+    const key = `${kind}:${path.resolve(root)}`
     let store = this.stores.get(key)
     if (!store) {
-      store = new PalaceStore({ root: key, kind, id, title })
+      store = new PalaceStore({ root: path.resolve(root), kind, id, title })
       this.stores.set(key, store)
     }
     return store
+  }
+
+  storeByRoot(root) {
+    if (root === undefined || root === null) return null
+    const resolved = path.resolve(String(root))
+    for (const store of this.stores.values()) {
+      if (store.root === resolved) return store
+    }
+    return null
   }
 
   userStore({ init = false } = {}) {
@@ -150,10 +226,11 @@ export class Engine {
         let list = registry.list()
         if (list && typeof list.then === 'function') list = await list
         for (const ws of list || []) {
-          if (!ws || typeof ws.path !== 'string' || !ws.path) continue
-          const abs = canonicalCwd(ws.path)
+          const mainDir = workspaceMainDirectory(registry, ws)
+          if (!mainDir) continue
+          const abs = canonicalCwd(mainDir)
           const store = this.workStore(abs)
-          if (!includeMissing && !store.exists() && !this.stores.has(path.resolve(store.root))) continue
+          if (!includeMissing && !store.exists()) continue
           if (byId.has(store.id)) continue
           const entry = {
             id: store.id,
@@ -192,14 +269,25 @@ export class Engine {
     if (id === 'user') return this.userStore()
     const palaces = await this.listKnownPalaces({ includeMissing: true })
     const hit = palaces.find((p) => p.id === id)
-    if (!hit) throw new Error(`未知的宫殿 id：${id}`)
+    if (!hit) {
+      const err = new Error(`未知的宫殿 id：${id}`)
+      err.code = 'bad-request'
+      err.status = 400
+      throw err
+    }
     return hit.store
   }
 
   async withLock(root, fn) {
     const key = path.resolve(root)
+    const held = this.lockContext.getStore()
+    if (held && held.has(key)) {
+      throw new Error(`检测到同一记忆宫（${key}）的重入加锁，已拒绝以避免死锁`)
+    }
+    const nextHeld = new Set(held || [])
+    nextHeld.add(key)
     const prev = this.locks.get(key) || Promise.resolve()
-    const run = prev.then(() => fn())
+    const run = prev.then(() => this.lockContext.run(nextHeld, fn))
     const tail = run.then(
       () => undefined,
       () => undefined,
@@ -210,6 +298,11 @@ export class Engine {
     } finally {
       if (this.locks.get(key) === tail) this.locks.delete(key)
     }
+  }
+
+  /** Run fn outside the current ALS lock-held context (e.g. before arming a timer). */
+  withoutLockContext(fn) {
+    return this.lockContext.exit(fn)
   }
 
   // ── model selection ──────────────────────────────────────────────────────
@@ -330,22 +423,12 @@ export class Engine {
     return { drawerId: null, segments: parsed.segments }
   }
 
-  resolveStoreForAddress(session, address, { write = false } = {}) {
-    const parsed = parseAddress(address)
-    if (parsed.drawerId) {
-      const { work, user } = this.sessionStores(session)
-      if (work?.exists() && work.findDrawer(parsed.drawerId)) return work
-      if (user?.exists() && user.findDrawer(parsed.drawerId)) return user
-      return write ? this.storeByScope(null, session, { init: true }) : work?.exists() ? work : user
-    }
-    if (parsed.palace === 'user') return this.userStore({ init: write })
-    if (parsed.palace === 'work') return this.storeByScope('work', session, { init: write })
-    return this.storeByScope(null, session, { init: write })
-  }
-
   readTarget(store, address) {
     if (!store.exists()) throw new Error('这座记忆宫还没有建立')
     const parsed = parseAddress(address)
+    if (parsed.palace && parsed.palace !== store.kind) {
+      throw new Error(`地址属于 ${parsed.palace} 宫，而当前宫是 ${store.kind}`)
+    }
     if (parsed.drawerId) {
       const found = store.findDrawer(parsed.drawerId)
       if (!found) throw new Error(`抽屉不存在：${parsed.drawerId}`)
@@ -390,6 +473,21 @@ export class Engine {
       rel = `wings/${segments[0]}/_wing.md`
       kind = 'wing'
       addressOut = `${store.kind}:${segments[0]}`
+    } else if (segments.length === 2 && segments[0] === 'pages' && segments[1].endsWith('.md')) {
+      // Relative door-list path `pages/<slug>.md`: resolve only when the slug is
+      // unambiguous in this palace; otherwise return the exact candidates.
+      const slug = segments[1].slice(0, -3)
+      const candidates = []
+      for (const w of store.structure().wings) {
+        for (const r of w.rooms) {
+          if (r.pages.some((pg) => pg.slug === slug)) candidates.push(`${w.slug}/${r.slug}/${slug}`)
+        }
+      }
+      if (!candidates.length) throw new Error(`找不到目标（page）：${slug}`)
+      if (candidates.length > 1) {
+        throw new Error(`页 ${slug} 在多个室中存在，请用完整地址：${candidates.map((a) => `${store.kind}:${a}`).join('、')}`)
+      }
+      return this.readTarget(store, candidates[0])
     } else if (segments.length === 2) {
       rel = `wings/${segments[0]}/rooms/${segments[1]}/_room.md`
       kind = 'room'
@@ -405,16 +503,17 @@ export class Engine {
     } else if (segments.length === 4 && segments[2] === 'drawers') {
       const found = store.findDrawer(segments[3])
       if (!found) throw new Error(`抽屉不存在：${segments[3]}`)
+      if (found.where !== 'room' || found.wing !== segments[0] || found.room !== segments[1]) {
+        const canonical = found.where === 'inbox'
+          ? `${store.kind}:inbox/drawers/${found.id}`
+          : `${store.kind}:${found.wing}/${found.room}/drawers/${found.id}`
+        throw new Error(`抽屉 ${found.id} 不在指定的室 ${segments[0]}/${segments[1]} 下（规范地址：${canonical}）`)
+      }
       return this.readTarget(store, found.id)
     } else {
       throw new Error('无法识别的地址')
     }
     const file = store.abs(rel)
-    if (!exists(file)) {
-      if (kind === 'map' || kind === 'wing' || kind === 'room' || kind === 'inbox') {
-        store.refreshDoors()
-      }
-    }
     if (!exists(file)) throw new Error(`找不到目标（${kind}）：${addressOut}`)
     const raw = readText(file)
     let meta = {}
@@ -440,7 +539,8 @@ export class Engine {
     const target = this.readTarget(store, address)
     const raw = target.raw
     const start = Math.max(0, Number(offset) || 0)
-    const max = Math.max(100, Math.min(20000, Number(limit) || 6000))
+    const rawLimit = Number(limit)
+    const max = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(20000, Math.floor(rawLimit)) : 6000
     const slice = raw.slice(start, start + max)
     const head = `〔${target.kind}〕${target.address}（共 ${raw.length} 字符${raw.length > start + slice.length ? `，本次显示 ${start}-${start + slice.length}` : ''}）`
     return `${head}\n\n${slice}`
@@ -488,6 +588,7 @@ export class Engine {
       let addr = `${palace}:${doc.address}`
       if (doc.type === 'page') addr = `${palace}:${doc.wing}/${doc.room}/${doc.page}`
       if (doc.type === 'corridor') addr = `${palace}:corridors/${doc.slug}`
+      if (doc.type === 'drawer') addr = doc.address
       const text = doc.summary || doc.body || ''
       lines.push(`${i + 1}. [${doc.type}] ${doc.title} — ${addr}（score ${Number(score).toFixed(1)}）`)
       const snip = snippet(text, tokens, 200)
@@ -505,71 +606,265 @@ export class Engine {
     const [wing, room] = segments
     return this.withLock(store.root, () => {
       this._ensureInit(store)
-      const result = store.setPlace({ wing, room: room || null, title, summary, keywords, cues })
-      store.appendLog(`${result.created ? '建立' : '更新'}${room ? '室' : '翼'} ${result.address}${title ? `（${title}）` : ''}`)
-      return result
+      store.beginBatch()
+      try {
+        const result = store.setPlace({ wing, room: room || null, title, summary, keywords, cues })
+        store.appendLog(`${result.created ? '建立' : '更新'}${room ? '室' : '翼'} ${result.address}${title ? `（${title}）` : ''}`)
+        return result
+      } finally {
+        store.endBatch()
+      }
     })
   }
 
   async fileDrawer(store, { drawer, wing, room }) {
     return this.withLock(store.root, () => {
       if (!store.exists()) throw new Error('这座记忆宫还没有建立')
-      const result = store.moveDrawerToRoom(String(drawer), String(wing), String(room))
-      store.appendLog(`归档抽屉 ${drawer} → ${wing}/${room}${result.moved ? '' : '（幂等）'}`)
-      return result
+      store.beginBatch()
+      try {
+        const result = store.moveDrawerToRoom(String(drawer), String(wing), String(room))
+        const suffix = result.moved
+          ? ''
+          : result.deduped
+            ? '（已去重）'
+            : '（幂等）'
+        store.appendLog(`归档抽屉 ${drawer} → ${wing}/${room}${suffix}`)
+        return result
+      } finally {
+        store.endBatch()
+      }
     })
   }
 
   async writePageOp(store, { address, markdown, title, sources, keywords, status }) {
     const { drawerId, segments } = this.localSegments(store, address)
     if (drawerId) throw new Error('write_page 需要 翼/室/页 地址')
-    let [wing, room, page] = segments
-    if (segments.length === 4 && segments[2] === 'pages') page = segments[3]
-    if (!wing || !room || !page || segments.length > 4) throw new Error('write_page 需要 翼/室/页 地址')
+    let wing
+    let room
+    let page
+    if (segments.length === 3) {
+      wing = segments[0]
+      room = segments[1]
+      page = segments[2]
+    } else if (segments.length === 4 && segments[2] === 'pages') {
+      wing = segments[0]
+      room = segments[1]
+      page = segments[3]
+    } else {
+      throw new Error('write_page 需要 翼/室/页 地址')
+    }
+    if (!wing || !room || !page) throw new Error('write_page 需要 翼/室/页 地址')
     const body = String(markdown ?? '')
     let sourcesList
     if (Array.isArray(sources)) sourcesList = asArray(sources).map(String)
-    else sourcesList = Array.from(new Set(body.match(DRAWER_ID_RE) || []))
+    else {
+      // Auto-extract candidates, but only keep ids that are real drawers: generic
+      // English words like "p-value" must not fail the page write.
+      sourcesList = Array.from(new Set(body.match(DRAWER_ID_RE) || [])).filter((id) => store.drawerExists(id))
+    }
     const cfg = this.cfg()
     return this.withLock(store.root, () => {
       this._ensureInit(store)
-      const result = store.writePage({
-        wing,
-        room,
-        page,
-        markdown: body,
-        title,
-        sources: sourcesList,
-        keywords,
-        status,
-        historyLimit: cfg.pageHistoryLimit,
-      })
-      store.appendLog(`写页 ${result.address}（来源 ${sourcesList.join('、') || '无'}）`)
-      return { ...result, sources: sourcesList }
+      store.beginBatch()
+      try {
+        const result = store.writePage({
+          wing,
+          room,
+          page,
+          markdown: body,
+          title,
+          sources: sourcesList,
+          keywords,
+          status,
+          historyLimit: cfg.pageHistoryLimit,
+        })
+        store.appendLog(`写页 ${result.address}（来源 ${sourcesList.join('、') || '无'}）`)
+        return { ...result, sources: sourcesList }
+      } finally {
+        store.endBatch()
+      }
     })
   }
 
   async putCorridorOp(store, { slug, title, summary, rooms, notes }) {
     return this.withLock(store.root, () => {
       this._ensureInit(store)
-      const result = store.putCorridor({ slug, title, summary, rooms, notes })
-      store.appendLog(`建廊道 corridors/${slug}：${result.rooms.join(' → ')}`)
-      return result
+      store.beginBatch()
+      try {
+        const result = store.putCorridor({ slug, title, summary, rooms, notes })
+        store.appendLog(`建廊道 corridors/${slug}：${result.rooms.join(' → ')}`)
+        return result
+      } finally {
+        store.endBatch()
+      }
     })
   }
 
   async promoteOp(store, { drawer }) {
     if (store.kind !== 'work') throw new Error('只有工作区宫可以把抽屉提升到用户宫')
+    const user = this.userStore()
+    if (canonicalCwd(store.root) === canonicalCwd(user.root)) {
+      const err = new Error('用户宫与工作区宫目录相同，无法提升抽屉（请修改 userRoot 或 workspaceDirName 配置）')
+      err.code = 'bad-request'
+      err.status = 400
+      throw err
+    }
     return this.withLock(store.root, async () => {
-      const user = this.userStore({ init: true })
+      const userInit = this.userStore({ init: true })
       return this.withLock(user.root, () => {
-        const result = store.promoteDrawer(String(drawer), user)
-        user.appendLog(result.copied ? `自我提升：复制来自工作区宫的抽屉 ${drawer}` : `自我提升：抽屉 ${drawer} 已在用户宫，跳过`)
-        if (result.copied && this.compiler) {
-          this.compiler.schedule(user, { reason: 'promote' })
+        userInit.beginBatch()
+        try {
+          const result = store.promoteDrawer(String(drawer), userInit)
+          userInit.appendLog(result.copied ? `自我提升：复制来自工作区宫的抽屉 ${drawer}` : `自我提升：抽屉 ${drawer} 已在用户宫，跳过`)
+          if (result.copied && this.compiler) {
+            this.compiler.schedule(userInit, { reason: 'promote' })
+          }
+          return result
+        } finally {
+          userInit.endBatch()
         }
-        return result
       })
+    })
+  }
+
+  /**
+   * Write the cross-project "user profile" into the user palace from a work
+   * palace compile (`note_user`). The default profile address is MERGED section
+   * by section; any other address is written as a normal whole page.
+   *
+   * Locking: only `user.root` is taken here. promoteOp takes work→user, and this
+   * method takes user-only, so the two can never form a wait cycle.
+   * Cross-palace drawer ids are never used as page sources: a compact source
+   * drawer is materialized inside the user palace (scheme a) so `lint` stays
+   * free of `source-missing`.
+   *
+   * @returns {{address: string, created: boolean, merged: boolean, added: number|null,
+   *   total: number|null, dropped: number, sources: string[]}}
+   */
+  async noteUserProfile(store, { markdown, address, title, keywords, sources } = {}) {
+    if (!store || store.kind !== 'work') {
+      throw badRequest('note_user 只在编译工作区宫时可用（编译用户宫时不可写入自身）')
+    }
+    const cfg = this.cfg()
+    if (!cfg.userProfileEnabled) throw badRequest('用户画像提取已关闭（userProfileEnabled=false）')
+    const body = String(markdown ?? '').trim()
+    if (!body) throw badRequest('note_user 需要 markdown（要点式正文）')
+    if (body.length > USER_PROFILE_NOTE_MAX_CHARS) {
+      throw badRequest(`note_user 的 markdown 过长（${body.length} 字符，上限 ${USER_PROFILE_NOTE_MAX_CHARS}）`)
+    }
+    const configured = normalizeProfileAddress(cfg.userProfileAddress || DEFAULT_PROFILE_ADDRESS)
+    if (!configured.ok) throw badRequest(`配置的 userProfileAddress 非法：${configured.error}`)
+    const wanted =
+      address === undefined || address === null || String(address).trim() === ''
+        ? configured
+        : normalizeProfileAddress(String(address))
+    if (!wanted.ok) throw badRequest(`note_user 地址非法：${wanted.error}`)
+    const isProfile = wanted.address === configured.address
+
+    const drawerIds = asArray(sources).map(String).filter(Boolean)
+    const missing = drawerIds.filter((id) => !store.drawerExists(id))
+    if (missing.length) {
+      throw badRequest(`note_user 的 sources 里有不存在的工作区宫抽屉：${missing.join('、')}`)
+    }
+
+    const user = this.userStore()
+    if (canonicalCwd(store.root) === canonicalCwd(user.root)) {
+      throw badRequest('用户宫与工作区宫目录相同，无法写入用户画像（请修改 userRoot 或 workspaceDirName 配置）')
+    }
+
+    return this.withLock(user.root, () => {
+      this._ensureInit(user)
+      user.beginBatch()
+      try {
+        if (!user.existsRoom(wanted.wing, wanted.room)) {
+          user.setPlace({
+            wing: wanted.wing,
+            room: wanted.room,
+            title: isProfile ? PROFILE_PAGE_TITLE : wanted.room,
+            summary: isProfile ? '用户画像与个人偏好（跨项目通用）' : undefined,
+          })
+        }
+
+        // Scheme (a): one compact source drawer inside the user palace, so the
+        // page's `sources` point at a drawer that really exists in that palace.
+        let sourceId = null
+        let sourceCreated = false
+        if (drawerIds.length) {
+          sourceId = profileSourceDrawerId(store.root, drawerIds)
+          const written = user.writeInboxDrawer({
+            id: sourceId,
+            data: {
+              type: 'drawer',
+              id: sourceId,
+              created: nowIso(),
+              origin: 'user-profile-source',
+              from: `${store.kind}:${store.root}`,
+              source_drawers: drawerIds,
+            },
+            body: buildProfileSourceBody({ workRoot: store.root, drawerIds }),
+          })
+          sourceCreated = written.created
+          // Idempotent: no-op when already filed into this very room.
+          user.moveDrawerToRoom(sourceId, wanted.wing, wanted.room)
+        }
+
+        const existing = user.readPage(wanted.wing, wanted.room, wanted.page)
+        let nextBody
+        let merged = null
+        if (isProfile) {
+          merged = mergeProfile(existing?.body || '', body, { maxChars: PROFILE_PAGE_MAX_CHARS })
+          nextBody = merged.body
+        } else {
+          nextBody = body
+        }
+
+        // Keep only sources that still resolve inside the user palace: a stale id
+        // would otherwise surface as a lint `source-missing` error.
+        const kept = asArray(existing?.data?.sources)
+          .map(String)
+          .filter((id) => user.drawerExists(id))
+        const sourcesList = Array.from(new Set(sourceId ? [...kept, sourceId] : kept))
+
+        const pageTitle = existing?.data?.title
+          || (typeof title === 'string' && title.trim() ? title.trim() : '')
+          || (isProfile ? PROFILE_PAGE_TITLE : wanted.page)
+        const keywordsList = Array.isArray(keywords)
+          ? keywords.map(String)
+          : asArray(existing?.data?.keywords).map(String)
+
+        const result = user.writePage({
+          wing: wanted.wing,
+          room: wanted.room,
+          page: wanted.page,
+          markdown: nextBody,
+          title: pageTitle,
+          sources: sourcesList,
+          keywords: keywordsList,
+          historyLimit: cfg.pageHistoryLimit,
+        })
+
+        const parts = [
+          merged
+            ? `画像${existing ? '合并' : '新建'}：新增 ${merged.added} 条，共 ${merged.total} 条`
+            : `写页 ${result.address}`,
+        ]
+        if (sourceId) parts.push(`来源抽屉 ${sourceId}${sourceCreated ? '（新建）' : '（复用）'}`)
+        if (merged?.dropped) parts.push(`超出 ${PROFILE_PAGE_MAX_CHARS} 字符，已截断最早 ${merged.dropped} 条`)
+        user.appendLog(`来自工作区宫 ${store.root} 的 note_user：${parts.join('；')}`)
+
+        return {
+          address: `${wanted.wing}/${wanted.room}/${wanted.page}`,
+          created: !existing,
+          merged: Boolean(merged),
+          added: merged ? merged.added : null,
+          total: merged ? merged.total : null,
+          dropped: merged ? merged.dropped : 0,
+          sources: sourcesList,
+          sourceDrawerId: sourceId,
+        }
+      } finally {
+        user.endBatch()
+      }
     })
   }
 
@@ -580,22 +875,27 @@ export class Engine {
     const id = `m-${compactDate()}-${randomHex(3)}`
     const body = `# 手动备忘\n\n${String(content ?? '').trim()}\n`
     return this.withLock(store.root, () => {
-      const written = store.writeInboxDrawer({
-        id,
-        data: {
-          type: 'drawer',
+      store.beginBatch()
+      try {
+        const written = store.writeInboxDrawer({
           id,
-          session: sid,
-          created: nowIso(),
-          reason: 'manual',
-          origin: 'manual',
-          suggested_room: room || undefined,
-        },
-        body,
-      })
-      store.appendLog(`手动备忘入门厅 ${id}`)
-      if (this.compiler) this.compiler.schedule(store, { reason: 'manual-note' })
-      return { id, palace: store.kind, created: written.created }
+          data: {
+            type: 'drawer',
+            id,
+            session: sid,
+            created: nowIso(),
+            reason: 'manual',
+            origin: 'manual',
+            suggested_room: room || undefined,
+          },
+          body,
+        })
+        store.appendLog(`手动备忘入门厅 ${id}`)
+        if (this.compiler) this.compiler.schedule(store, { reason: 'manual-note' })
+        return { id, palace: store.kind, created: written.created }
+      } finally {
+        store.endBatch()
+      }
     })
   }
 
@@ -604,11 +904,15 @@ export class Engine {
     const entry = this.ctx.fiber?.entry
     if (editor && entry) {
       await editor.edit(entry, (current) => ({ ...current, ...patch }))
+      this.compiler?.resetFailures?.()
+      if (this.cfg().enabled) this.compiler?.startIdle?.()
       return { ok: true, via: 'configEditor' }
     }
     const settings = this.ctx.get?.('settings')
     if (settings && typeof settings.update === 'function') {
       await settings.update(PLUGIN_NAME, patch)
+      this.compiler?.resetFailures?.()
+      if (this.cfg().enabled) this.compiler?.startIdle?.()
       return { ok: true, via: 'settings' }
     }
     throw new Error('当前 profile 无法保存插件配置（缺少 configEditor/settings）')

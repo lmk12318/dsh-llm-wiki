@@ -98,7 +98,7 @@ test('capture: turn events become a verbatim drawer and schedule compile', async
   }
 })
 
-test('recall: injects once for a new user message and acks on commit', async () => {
+test('recall: pre-step only observes; runtime-context provider is idempotent and gated', async () => {
   const dir = tmpDir('recall')
   try {
     const engine = new Engine(fakeCtx(), rawConfig(dir, { compileEnabled: false }))
@@ -123,7 +123,7 @@ test('recall: injects once for a new user message and acks on commit', async () 
       room: 'answer',
       page: 'style',
       title: '回答风格',
-      markdown: '# 回答风格\n\n结论先行，再给理由。\n',
+      markdown: '# 回答风格\n\n结论先行，再给理由。模板占位 {{not_a_var}}\n',
       sources: ['d-20261218-abcd1234-t1'],
       keywords: ['回答', '结论'],
       historyLimit: 3,
@@ -140,33 +140,59 @@ test('recall: injects once for a new user message and acks on commit', async () 
       source: { kind: 'user' },
     })
     const payload = { agent: { session }, signal: { aborted: false } }
-    const next = async () => ({ kind: 'enter', messages: [userMsg] })
-    const first = await recall.onPreStep(payload, next)
+    const first = await recall.onPreStep(payload, async () => ({ kind: 'enter', messages: [userMsg] }))
     assert.equal(first.kind, 'enter')
-    assert.equal(first.messages.length, 2)
-    assert.equal(first.messages[1].id, userMsg.id)
-    assert.equal(first.messages[0].source.kind, 'plugin:llm-wiki')
-    assert.match(first.messages[0].content[0].text, /<llm-wiki-recall>/)
-    assert.match(first.messages[0].content[0].text, /回答风格/)
-    assert.ok(first.messages[0].content[0].text.length <= 2200)
-    assert.equal(first.messages[0].source.form, 'recall')
+    assert.equal(first.messages.length, 1, 'pre-step must not inject plugin-owned user messages')
+    assert.equal(first.messages[0].id, userMsg.id)
 
+    const providerCtx = { session, agent: { session } }
+    const block1 = recall.contextText(providerCtx)
+    assert.match(block1, /回答风格/)
+    assert.match(block1, /【记忆宫殿 · 引路】/)
+    assert.match(block1, /\{\{not_a_var\}\}/, 'recall text must keep literal template syntax')
+    assert.doesNotMatch(block1, /<llm-wiki-recall>/)
+    assert.ok(block1.length <= 2000)
+    for (let i = 0; i < 5; i++) {
+      assert.equal(recall.contextText(providerCtx), block1, 'provider must be idempotent for one user message')
+    }
+    assert.equal(engine.lastRecall.sessionId, 'sess-recall-1')
+    assert.equal(engine.lastRecall.userMsgId, userMsg.id)
+    assert.equal(engine.lastRecall.rooms, 1, 'lastRecall.rooms must count injected room chunks')
+    assert.equal(engine.lastRecall.chars, block1.length)
+
+    // Same user message in a later step: no change, same text.
     const second = await recall.onPreStep(payload, async () => ({ kind: 'enter', messages: [userMsg] }))
-    assert.equal(second.messages.length, 1, 'same user message must not be injected twice')
+    assert.equal(second.messages.length, 1)
+    assert.equal(recall.contextText(providerCtx), block1)
 
-    recall.observeEvent(session, {
-      type: 'user/message',
-      data: { id: first.messages[0].id, source: { kind: 'plugin:llm-wiki' }, content: [] },
-    })
-    const third = await recall.onPreStep(payload, async () => ({ kind: 'enter', messages: [userMsg] }))
-    assert.equal(third.messages.length, 1, 'acked user message stays skipped')
-
+    // Unrelated new message: low-score body matches are filtered out → empty text.
     const unrelated = createUserMessage({
       content: [{ type: 'text', text: '今天天气如何' }],
       source: { kind: 'user' },
     })
-    const fourth = await recall.onPreStep(payload, async () => ({ kind: 'enter', messages: [unrelated] }))
-    assert.equal(fourth.messages.length, 1, 'no matching memory should mean no injection')
+    const third = await recall.onPreStep(payload, async () => ({ kind: 'enter', messages: [unrelated] }))
+    assert.equal(third.messages.length, 1)
+    assert.equal(recall.contextText(providerCtx), '')
+
+    // Recall disabled → empty.
+    engine.rawConfig.recallEnabled = false
+    assert.equal(recall.contextText(providerCtx), '')
+    engine.rawConfig.recallEnabled = true
+
+    // Subagent origin → empty.
+    session.header.origin = 'subagent'
+    assert.equal(recall.contextText(providerCtx), '')
+    session.header.origin = undefined
+
+    // Fallback when a restored session has no pre-step record yet.
+    recall.forget('sess-recall-1')
+    session.snapshotEvents = () => [
+      { type: 'user/message', data: { id: userMsg.id, source: { kind: 'user' }, content: [{ type: 'text', text: '以后回答问题想先看结论' }] } },
+    ]
+    assert.equal(recall.contextText(providerCtx), block1)
+    recall.forget('sess-recall-1')
+    session.snapshotEvents = () => []
+    assert.equal(recall.contextText(providerCtx), '')
   } finally {
     fs.rmSync(dir, { recursive: true, force: true })
   }

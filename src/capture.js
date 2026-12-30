@@ -1,10 +1,11 @@
-import { blocksText, compactDate, dateHeading, nowIso, shortSession } from './util.js'
+import { blocksText, compactDate, dateHeading, nowIso, shortSession, randomHex } from './util.js'
 
 const SKIP_ORIGINS = new Set(['subagent', 'side', 'rewind'])
 
 export function createCapture(engine) {
   const buffers = new Map()
   const seenTurns = new Set()
+  const pendingTurns = new Set()
 
   function captureEnabled(session) {
     if (SKIP_ORIGINS.has(session?.header?.origin)) return false
@@ -19,6 +20,10 @@ export function createCapture(engine) {
     const type = event.type
 
     if (type === 'turn/start') {
+      if (buffers.size >= 500 && !buffers.has(sid)) {
+        const oldest = buffers.keys().next().value
+        if (oldest !== undefined) buffers.delete(oldest)
+      }
       buffers.set(sid, { turn: event.data?.turn ?? null, events: [], startedAt: nowIso() })
       return
     }
@@ -32,10 +37,16 @@ export function createCapture(engine) {
       const text = blocksText(event.data?.message?.content)
       if (text.trim()) buf.events.push({ type, text, seq: event.seq })
     } else if (type === 'tool/call') {
+      const cfg = engine.cfg()
+      const maxArgs = cfg.captureMaxToolArgsChars ?? cfg.captureMaxToolResultChars
+      let args = String(event.data?.arguments ?? '')
+      if (args.length > maxArgs) {
+        args = `${args.slice(0, maxArgs)}…〔参数已截断〕`
+      }
       buf.events.push({
         type,
         name: String(event.data?.name ?? '?'),
-        args: String(event.data?.arguments ?? ''),
+        args,
         seq: event.seq,
       })
     } else if (type === 'tool/result') {
@@ -67,19 +78,15 @@ export function createCapture(engine) {
     if (!cfg.enabled || !cfg.captureEnabled) return
     if (SKIP_ORIGINS.has(session?.header?.origin)) return
     const turnKey = `${sid}:${turn}`
-    if (seenTurns.has(turnKey)) return
-    seenTurns.add(turnKey)
-    if (seenTurns.size > 5000) {
-      // bound the dedupe set; losing old entries only risks a duplicate drawer after a very long session
-      const first = seenTurns.values().next().value
-      if (first !== undefined) seenTurns.delete(first)
-    }
+    if (seenTurns.has(turnKey) || pendingTurns.has(turnKey)) return
+    pendingTurns.add(turnKey)
 
     const id = `d-${compactDate()}-${shortSession(sid)}-t${turn}`
     let store
     try {
       store = engine.storeByScope(null, session, { init: true })
     } catch (err) {
+      pendingTurns.delete(turnKey)
       engine.log('warn', `无法确定记忆宫：${err?.message ?? err}`)
       return
     }
@@ -115,19 +122,38 @@ export function createCapture(engine) {
 
     engine
       .withLock(store.root, () => {
-        if (store.findDrawer(id)) return
-        const written = store.writeInboxDrawer({ id, data, body })
+        // On a cross-session id collision (same 8-char prefix + turn) pick a fresh
+        // suffix instead of dropping the turn. Mark seen only after durable success.
+        let finalId = id
+        while (true) {
+          const existing = store.findDrawer(finalId)
+          if (!existing) break
+          if (String(existing.data?.session || '') === sid) return false
+          finalId = `${id}-${randomHex(2)}`
+        }
+        const written = store.writeInboxDrawer({ id: finalId, data: { ...data, id: finalId }, body })
         if (written.created) {
-          store.appendLog(`捕获第 ${turn} 轮 → 门厅 ${id}（reason=${reason}）`)
+          store.appendLog(`捕获第 ${turn} 轮 → 门厅 ${finalId}（reason=${reason}）`)
           if (engine.compiler) engine.compiler.schedule(store, { reason: 'turn' })
+        }
+        return true
+      })
+      .then((ok) => {
+        if (ok) {
+          seenTurns.add(turnKey)
+          if (seenTurns.size > 5000) {
+            const first = seenTurns.values().next().value
+            if (first !== undefined) seenTurns.delete(first)
+          }
         }
       })
       .catch((err) => engine.log('warn', `写入抽屉失败：${id}: ${err?.message ?? err}`))
+      .finally(() => pendingTurns.delete(turnKey))
   }
 
   function forget(sessionId) {
     buffers.delete(String(sessionId ?? ''))
   }
 
-  return { handle, forget, flushWithTurn: null }
+  return { handle, forget }
 }

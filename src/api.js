@@ -1,5 +1,8 @@
 import { nowIso } from './util.js'
 import { snippet } from './search.js'
+import { NUMERIC_LIMITS, isValidWorkspaceDirName } from './config.js'
+import { validateUserRoot } from './engine.js'
+import { normalizeProfileAddress } from './user-profile.js'
 
 const API_PREFIX = '/llm-wiki/api'
 const MAX_BODY_BYTES = 1 << 20
@@ -22,10 +25,14 @@ const CONFIG_KEYS = {
   idleCompileIntervalMs: 'number',
   recallBudgetChars: 'number',
   recallMaxRooms: 'number',
+  recallMinScore: 'number',
   pageHistoryLimit: 'number',
+  userProfileEnabled: 'boolean',
+  userProfileAddress: 'string',
   userRoot: 'string',
   workspaceDirName: 'string',
   captureMaxToolResultChars: 'number',
+  captureMaxToolArgsChars: 'number',
 }
 
 // ── request fence (loopback / trusted-host / bind host / same-origin) ─────
@@ -42,7 +49,9 @@ function isLoopbackHostname(hostname) {
   return parts.length === 4 && parts[0] === '127' && parts.every((p) => /^\d{1,3}$/.test(p) && Number(p) <= 255)
 }
 function canonicalAuthority(entry, url, scheme) {
-  const port = url.port !== '' ? url.port : new URL(`${scheme}//${entry}`).port
+  void scheme
+  const otherScheme = url.protocol === 'http:' ? 'https:' : 'http:'
+  const port = url.port !== '' ? url.port : new URL(`${otherScheme}//${entry}`).port
   return port === '' ? url.hostname : `${url.hostname}:${port}`
 }
 function matchesTrustedAuthority(hostUrl, entries, scheme) {
@@ -58,7 +67,7 @@ function readTrustedHostsFromArgv(argv = process.argv) {
   const out = []
   for (let i = 0; i < argv.length; i++) {
     const arg = String(argv[i])
-    if (!arg.startsWith('--trusted-host')) continue
+    if (arg !== '--trusted-host' && !arg.startsWith('--trusted-host=')) continue
     const eq = arg.indexOf('=')
     if (eq !== -1) {
       const v = arg.slice(eq + 1).trim()
@@ -76,6 +85,27 @@ function readTrustedHostsFromArgv(argv = process.argv) {
   return out
 }
 function readTrustedHosts(ctx) {
+  try {
+    const conn = ctx?.connection ?? ctx?.get?.('connection')
+    if (conn && Array.isArray(conn.trustedHosts)) {
+      const list = conn.trustedHosts.filter((v) => typeof v === 'string' && v.trim() !== '')
+      if (list.length) return list
+    }
+  } catch {
+    // optional service
+  }
+  try {
+    const configService = ctx?.config ?? ctx?.get?.('config')
+    let conf = configService?.resolveConfigByPackage?.('@deepseek-ai/dsh-client-connection')
+    let hosts = conf?.trustedHosts
+    if (hosts && typeof hosts.get === 'function') hosts = hosts.get()
+    if (Array.isArray(hosts)) {
+      const list = hosts.filter((v) => typeof v === 'string' && v.trim() !== '')
+      if (list.length) return list
+    }
+  } catch {
+    // optional service
+  }
   for (const name of ['webStartup', 'webRuntime']) {
     try {
       const svc = ctx?.[name] ?? ctx?.get?.(name)
@@ -136,12 +166,20 @@ function requestFenceAllows(headers, ctx, scheme) {
 async function readJsonBody(req) {
   const chunks = []
   let total = 0
+  let tooLarge = false
+  // Drain the whole request stream before answering: throwing inside the async
+  // iterator closes the socket before the 400 response can be written.
   for await (const chunk of req) {
     const buffer = Buffer.from(chunk)
     total += buffer.length
-    if (total > MAX_BODY_BYTES) throw badRequest('request body too large')
-    chunks.push(buffer)
+    if (total > MAX_BODY_BYTES) {
+      tooLarge = true
+      chunks.length = 0
+      continue
+    }
+    if (!tooLarge) chunks.push(buffer)
   }
+  if (tooLarge) throw badRequest('request body too large')
   const text = Buffer.concat(chunks).toString('utf8')
   if (!text.trim()) return {}
   try {
@@ -156,8 +194,8 @@ function badRequest(message) {
   err.status = 400
   return err
 }
-function writeJson(res, status, body) {
-  res.writeHead(status, { 'content-type': 'application/json; charset=utf-8' })
+function writeJson(res, status, body, headers = {}) {
+  res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', ...headers })
   res.end(JSON.stringify(body))
 }
 function writeOk(res, value) {
@@ -226,7 +264,12 @@ export async function handleApi(engine, method, payload) {
     const store = await engine.resolvePalaceById(String(payload?.palace || 'user'))
     const address = String(payload?.address || '')
     if (!address) throw badRequest('address 不能为空')
-    const target = engine.readTarget(store, address)
+    let target
+    try {
+      target = engine.readTarget(store, address)
+    } catch (err) {
+      throw badRequest(err?.message ?? String(err))
+    }
     return {
       palace: String(payload?.palace || 'user'),
       kind: target.kind,
@@ -267,23 +310,58 @@ export async function handleApi(engine, method, payload) {
     const palaceId = String(payload?.palace || 'user')
     const store = await engine.resolvePalaceById(palaceId)
     const address = String(payload?.address || '')
-    const content = String(payload?.content ?? '')
-    const expectedHash = payload?.expectedHash ? String(payload.expectedHash) : undefined
-    const { segments } = engine.localSegments(store, address)
-    let [wing, room, page] = segments
-    if (segments.length === 4 && segments[2] === 'pages') page = segments[3]
-    if (!wing || !room || !page || segments.length > 4) throw badRequest('只允许编辑 翼/室/页 地址')
+    if (typeof payload?.content !== 'string') throw badRequest('content 必须是字符串')
+    const content = payload.content
+    let expectedHash
+    if (payload?.expectedHash !== undefined && payload?.expectedHash !== null) {
+      if (typeof payload.expectedHash !== 'string' || !payload.expectedHash) throw badRequest('expectedHash 无效')
+      expectedHash = payload.expectedHash
+    }
+    let segments
+    try {
+      segments = engine.localSegments(store, address).segments
+    } catch (err) {
+      throw badRequest(err?.message ?? String(err))
+    }
+    let wing
+    let room
+    let page
+    if (segments.length === 3) {
+      wing = segments[0]
+      room = segments[1]
+      page = segments[2]
+    } else if (segments.length === 4 && segments[2] === 'pages') {
+      wing = segments[0]
+      room = segments[1]
+      page = segments[3]
+    } else {
+      throw badRequest('只允许编辑 翼/室/页 地址')
+    }
+    if (!wing || !room || !page) throw badRequest('只允许编辑 翼/室/页 地址')
     return engine.withLock(store.root, () => {
-      const result = store.savePageRaw({ wing, room, page, content, expectedHash })
-      store.appendLog(`人工编辑页面 ${result.address}`)
-      return result
+      store.beginBatch()
+      try {
+        const result = store.savePageRaw({
+          wing,
+          room,
+          page,
+          content,
+          expectedHash,
+          historyLimit: engine.cfg().pageHistoryLimit,
+        })
+        store.appendLog(`人工编辑页面 ${result.address}`)
+        return result
+      } finally {
+        store.endBatch()
+      }
     })
   }
 
   if (method === 'compile') {
     const palaceId = String(payload?.palace || 'user')
+    if (!engine.cfg().enabled) throw badRequest('记忆宫殿总开关已关闭，无法触发编译')
     const store = await engine.resolvePalaceById(palaceId)
-    if (!store.exists()) throw new Error('这座记忆宫还没有建立')
+    if (!store.exists()) throw badRequest('这座记忆宫还没有建立')
     const pending = store.listInboxIds().length
     if (!pending) return { accepted: false, pending: 0, status: engine.compiler?.statusFor(store.root) || null }
     engine.compiler?.trigger(store, { force: true })
@@ -293,7 +371,7 @@ export async function handleApi(engine, method, payload) {
   if (method === 'compileStatus') {
     const palaceId = String(payload?.palace || 'user')
     const store = await engine.resolvePalaceById(palaceId)
-    if (!store.exists()) throw new Error('这座记忆宫还没有建立')
+    if (!store.exists()) throw badRequest('这座记忆宫还没有建立')
     const pending = store.listInboxIds().length
     return { ...(engine.compiler?.statusFor(store.root) || { state: 'idle' }), pending }
   }
@@ -314,19 +392,35 @@ export async function handleApi(engine, method, payload) {
     if (!patch || typeof patch !== 'object' || Array.isArray(patch)) throw badRequest('patch must be an object')
     const clean = {}
     for (const [key, value] of Object.entries(patch)) {
-      const type = CONFIG_KEYS[key]
+      const type = Object.hasOwn(CONFIG_KEYS, key) ? CONFIG_KEYS[key] : undefined
       if (!type) throw badRequest(`不允许修改的配置项：${key}`)
       if (type === 'boolean') {
         if (typeof value !== 'boolean') throw badRequest(`${key} 必须是布尔值`)
         clean[key] = value
       } else if (type === 'number') {
-        const n = Number(value)
-        if (!Number.isFinite(n) || n < 0) throw badRequest(`${key} 必须是非负数字`)
-        clean[key] = n
+        if (typeof value !== 'number' || !Number.isFinite(value)) {
+          throw badRequest(`${key} 必须是数字`)
+        }
+        const limits = NUMERIC_LIMITS[key] || { min: 0, max: Number.MAX_SAFE_INTEGER }
+        if (value < limits.min || value > limits.max) {
+          throw badRequest(`${key} 必须是 ${limits.min}~${limits.max} 之间的数字`)
+        }
+        if (key !== 'recallMinScore' && !Number.isInteger(value)) {
+          throw badRequest(`${key} 必须是整数`)
+        }
+        clean[key] = value
       } else if (type === 'string') {
         if (typeof value !== 'string') throw badRequest(`${key} 必须是字符串`)
-        if (key === 'workspaceDirName' && (!value || value.includes('/') || value.includes('\\') || value === '.' || value === '..')) {
-          throw badRequest('workspaceDirName 非法')
+        if (key === 'workspaceDirName' && !isValidWorkspaceDirName(value)) {
+          throw badRequest('workspaceDirName 必须是隐藏目录名（如 .dsh-llm-wiki），不能含斜杠或 ..')
+        }
+        if (key === 'userRoot') {
+          const msg = validateUserRoot(value)
+          if (msg) throw badRequest(msg)
+        }
+        if (key === 'userProfileAddress') {
+          const parsed = normalizeProfileAddress(value)
+          if (!parsed.ok) throw badRequest(`userProfileAddress 非法：${parsed.error}`)
         }
         clean[key] = value
       }
@@ -355,10 +449,21 @@ export function registerApi(ctx, engine) {
             return
           }
           if (req.method !== 'POST') {
-            writeJson(res, 405, { ok: false, error: { code: 'method-error', message: 'method not allowed' } })
+            writeJson(
+              res,
+              405,
+              { ok: false, error: { code: 'method-error', message: 'method not allowed' } },
+              { allow: 'POST' },
+            )
             return
           }
-          const pathname = new URL(req.url ?? '/', 'http://dsh.internal').pathname
+          let pathname
+          try {
+            pathname = new URL(req.url ?? '/', 'http://dsh.internal').pathname
+          } catch {
+            writeJson(res, 400, { ok: false, error: { code: 'bad-request', message: 'invalid request url' } })
+            return
+          }
           const method = pathname.startsWith(`${API_PREFIX}/`) ? pathname.slice(API_PREFIX.length + 1) : ''
           if (!method || method.includes('/')) {
             writeJson(res, 404, { ok: false, error: { code: 'not-found', message: 'unknown api method' } })

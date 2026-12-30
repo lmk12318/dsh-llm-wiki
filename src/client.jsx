@@ -1,4 +1,13 @@
 import * as React from 'react'
+import {
+  ALL_PALACES,
+  planSearch,
+  readStoredPalace,
+  saveTargetPalace,
+  settleOnOverview,
+  statsHaveContent,
+  writeStoredPalace,
+} from './palace-choice.js'
 
 const NS = 'llm-wiki'
 
@@ -16,7 +25,9 @@ const zh = {
   pages: '页',
   drawers: '抽屉',
   noResults: '没有搜到相关记忆。',
+  noResultsEmptyPalace: '当前宫为空，可切换到工作区宫，或在上方宫殿下拉框里选「搜索全部宫」。',
   resultsTitle: '搜索结果',
+  resultsTitleCount: '搜索结果（{n} 条）',
   empty: '从左侧选一扇门、一张页，或搜索记忆。',
   emptyTree: '这座记忆宫还是空的。',
   readonly: '只读',
@@ -29,6 +40,8 @@ const zh = {
   toggleCompile: '自动编译',
   toggleRecall: '自动召回',
   toggleIdle: '空闲编译',
+  toggleUserProfile: '用户画像',
+  userProfileHint: '编译工作区宫时，把与用户本人相关的跨项目要点写进用户宫画像页（关闭即停止跨宫写入）',
   idleAfterMin: '空闲后(分)',
   idleAfterMinTitle: '无会话活动多久后判定为空闲（分钟）',
   idleIntervalMin: '巡检(分)',
@@ -65,10 +78,26 @@ const zh = {
   recallBudget: '召回预算(字)',
   recallBudgetTitle: '单次召回注入的字符预算',
   saveConfig: '保存配置',
+  invalidBudget: '召回预算需为 200~100000 的数字。',
+  invalidIdleAfter: '空闲等待需为 0~43200 的数字（分钟）。',
+  invalidIdleInterval: '巡检间隔需为 1~1440 的数字（分钟）。',
+  captureHint: '捕获的对话原文与工具参数保存在本地记忆宫，可能发送给编译模型归档并用于跨会话召回。',
   palaceData: '宫',
   root: '根目录',
   searchAllPalaces: '搜索全部宫',
+  searchAllHint: '「搜索全部宫」模式下不显示宫树；点搜索结果会自动切到它所在的宫。',
+  searchAllCompileHint: '搜索全部宫时不能触发编译，请先选择具体宫。',
+  searchNeedQuery: '请输入关键词再搜索。',
   close: '关闭',
+  userPalace: '用户宫',
+  workPalace: '工作区宫',
+  kindMap: '总图',
+  kindWing: '翼门',
+  kindRoom: '室门',
+  kindCorridor: '廊道',
+  kindPage: '页',
+  kindDrawer: '抽屉',
+  kindInbox: '门厅',
 }
 
 const en = {
@@ -85,7 +114,9 @@ const en = {
   pages: 'Pages',
   drawers: 'Drawers',
   noResults: 'No related memories found.',
+  noResultsEmptyPalace: 'This palace is empty. Switch to a workspace palace, or pick "Search all palaces" above.',
   resultsTitle: 'Search results',
+  resultsTitleCount: 'Search results ({n})',
   empty: 'Pick a door or page on the left, or search.',
   emptyTree: 'This palace is empty.',
   readonly: 'read only',
@@ -98,6 +129,8 @@ const en = {
   toggleCompile: 'Auto compile',
   toggleRecall: 'Auto recall',
   toggleIdle: 'Idle compile',
+  toggleUserProfile: 'User profile',
+  userProfileHint: 'During workspace compiles, extract cross-project facts about the user into the user palace profile page (off = no cross-palace writes)',
   idleAfterMin: 'Idle (min)',
   idleAfterMinTitle: 'Minutes without session activity before a sweep counts as idle',
   idleIntervalMin: 'Check (min)',
@@ -134,10 +167,27 @@ const en = {
   recallBudget: 'Recall (chars)',
   recallBudgetTitle: 'Character budget of one recall injection',
   saveConfig: 'Save config',
+  invalidBudget: 'Recall budget must be a number between 200 and 100000.',
+  invalidIdleAfter: 'Idle delay must be a number between 0 and 43200 (minutes).',
+  invalidIdleInterval: 'Check interval must be a number between 1 and 1440 (minutes).',
+  captureHint: 'Captured conversation text and tool arguments are stored in the local memory palace and may be sent to the compiler model and recalled across sessions.',
   palaceData: 'Palace',
   root: 'Root',
   searchAllPalaces: 'Search all palaces',
+  searchAllHint:
+    'The tree is hidden in "Search all palaces" mode; opening a result switches to the palace that owns it.',
+  searchAllCompileHint: 'Compiling needs a single palace; pick one first.',
+  searchNeedQuery: 'Type a keyword first.',
   close: 'Close',
+  userPalace: 'User palace',
+  workPalace: 'Workspace palace',
+  kindMap: 'Map',
+  kindWing: 'Wing',
+  kindRoom: 'Room',
+  kindCorridor: 'Corridor',
+  kindPage: 'Page',
+  kindDrawer: 'Drawer',
+  kindInbox: 'Door hall',
 }
 
 const C = {
@@ -300,6 +350,18 @@ const S = {
     boxSizing: 'border-box',
   },
   hint: { padding: '6px 16px', color: C.sub, fontSize: 12 },
+  // Search results live at the top of the main column (always visible), never
+  // under the tree in the narrow side column where they used to scroll away.
+  resultsBox: {
+    borderBottom: `1px solid ${C.border1}`,
+    background: C.layer1,
+    padding: '8px 16px 10px',
+    maxHeight: 320,
+    overflow: 'auto',
+  },
+  resultsHead: { display: 'flex', alignItems: 'center', gap: 8, marginBottom: 6 },
+  resultsCount: { fontWeight: 600, fontSize: 12.5, color: C.text },
+  resultsScope: { fontSize: 11.5, color: C.sub, flex: 1, wordBreak: 'break-word' },
   empty: {
     flex: 1,
     display: 'flex',
@@ -384,8 +446,16 @@ S.compactSelect = {
   ...S.compactSelect,
 }
 
-function kindLabel(kind) {
-  const map = { map: '总图', wing: '翼门', room: '室门', corridor: '廊道', page: '页', drawer: '抽屉', inbox: '门厅' }
+function kindLabel(kind, t) {
+  const map = {
+    map: t('kindMap'),
+    wing: t('kindWing'),
+    room: t('kindRoom'),
+    corridor: t('kindCorridor'),
+    page: t('kindPage'),
+    drawer: t('kindDrawer'),
+    inbox: t('kindInbox'),
+  }
   return map[kind] || kind
 }
 
@@ -393,8 +463,15 @@ function computeBase() {
   try {
     for (const s of document.querySelectorAll('script[src*="/plugins/"]')) {
       const src = s.src || ''
-      const idx = src.indexOf('/plugins/')
-      if (idx !== -1) return src.slice(0, idx)
+      let url
+      try {
+        url = new URL(src, document.location.href)
+      } catch {
+        continue
+      }
+      if (url.origin !== document.location.origin) continue
+      const idx = url.pathname.indexOf('/plugins/')
+      if (idx !== -1) return `${url.origin}${url.pathname.slice(0, idx)}`
     }
     return String(document.location.pathname || '').replace(/\/+$/, '')
   } catch {
@@ -464,13 +541,22 @@ export function apply(ctx) {
 
   function MemoryPalacePage() {
     const [overview, setOverview] = React.useState(null)
-    const [palaceId, setPalaceId] = React.useState('user')
+    // Spec A: start from the remembered palace; the first overview then refines
+    // it to a palace that actually holds content (the user palace is often empty).
+    const [palaceId, setPalaceId] = React.useState(() => readStoredPalace() || 'user')
+    // Gates the first tree load: false until the palace choice is settled, so the
+    // tree loads once instead of first loading 'user' and then reloading.
+    const [treeArmed, setTreeArmed] = React.useState(false)
     const [tree, setTree] = React.useState(null)
     const [doc, setDoc] = React.useState(null)
     const [draft, setDraft] = React.useState('')
     const [dirty, setDirty] = React.useState(false)
     const [query, setQuery] = React.useState('')
     const [results, setResults] = React.useState(null)
+    // Scope + keyword of the last search, so the results header stays truthful
+    // even after the user edits the input again.
+    const [searchedQuery, setSearchedQuery] = React.useState('')
+    const [searchedPalace, setSearchedPalace] = React.useState('')
     const [issues, setIssues] = React.useState(null)
     const [feedback, setFeedback] = React.useState('')
     const [errorDismissed, setErrorDismissed] = React.useState(false)
@@ -487,9 +573,26 @@ export function apply(ctx) {
     const [idleIntervalDraft, setIdleIntervalDraft] = React.useState('')
     const selectedRef = React.useRef(palaceId)
     const compilePollRef = React.useRef(0)
+    const compileActiveRef = React.useRef(false)
     const compileUiTimerRef = React.useRef(null)
+    const openSeqRef = React.useRef(0)
+    const treeSeqRef = React.useRef(0)
+    const searchSeqRef = React.useRef(0)
+    const lintSeqRef = React.useRef(0)
+    const draftRef = React.useRef('')
+    const docRef = React.useRef(null)
+    const lastStatsSigRef = React.useRef(null)
+    // Two latches for the initial palace choice (see settleOnOverview):
+    // `autoSettled` keeps a 4s overview poll from moving the user off the picked
+    // palace, `userLocked` stops auto-picking entirely once the user chose one by
+    // hand. Neither latch is set by a failed overview, so a later successful poll
+    // still settles (the P2 regression: an error used to give up permanently).
+    const autoSettledRef = React.useRef(false)
+    const userLockedRef = React.useRef(false)
 
     selectedRef.current = palaceId
+    draftRef.current = draft
+    docRef.current = doc
 
     const fail = (e) => setError(String(e?.message || e))
 
@@ -497,6 +600,27 @@ export function apply(ctx) {
       setIssues(null)
       setFeedback('')
       setErrorDismissed(true)
+      setCompileView(null)
+    }
+
+    function updateCompileActive(value) {
+      compileActiveRef.current = value
+      setCompileActive(value)
+    }
+
+    // Invalidate in-flight palace-scoped requests and compile polling when the
+    // active palace changes so old-palace results/locks never bleed into it.
+    function invalidatePalaceAsync() {
+      openSeqRef.current += 1
+      treeSeqRef.current += 1
+      searchSeqRef.current += 1
+      lintSeqRef.current += 1
+      compilePollRef.current += 1
+      if (compileUiTimerRef.current) {
+        clearTimeout(compileUiTimerRef.current)
+        compileUiTimerRef.current = null
+      }
+      updateCompileActive(false)
       setCompileView(null)
     }
 
@@ -524,13 +648,13 @@ export function apply(ctx) {
     }
 
     async function loadModels() {
-      clearPanel()
       setModelsError('')
+      setModelGroups(null)
       try {
         const value = await api('models')
         setModelGroups(value.groups || [])
         if (value.errors?.length) {
-          setModelsError(value.errors.map((e) => `${e.provider}: ${e.message}`).join('；'))
+          setModelsError(value.errors.map((e) => `${e.provider}: ${e.message}`).join('; '))
         }
       } catch (e) {
         setModelGroups([])
@@ -539,18 +663,53 @@ export function apply(ctx) {
     }
 
     async function loadTree(id) {
+      const seq = ++treeSeqRef.current
       try {
         const value = await api('tree', { palace: id })
+        if (seq !== treeSeqRef.current) return
         setTree(value.tree)
       } catch (e) {
+        if (seq !== treeSeqRef.current) return
         fail(e)
       }
     }
 
     React.useEffect(() => {
       refreshOverview()
-      loadTree('user')
       loadModels()
+    }, [])
+
+    // Background refresh: keeps pending count, stats and the compile button fresh
+    // while the panel is visible; pauses when the document is hidden.
+    React.useEffect(() => {
+      let stopped = false
+      const tick = async () => {
+        if (stopped) return
+        if (typeof document !== 'undefined' && document.hidden) return
+        try {
+          const value = await api('overview')
+          if (stopped) return
+          setOverview(value)
+          const p = (value?.palaces || []).find((x) => x.id === selectedRef.current)
+          const sig = JSON.stringify(p?.stats || null)
+          if (p && sig !== lastStatsSigRef.current) {
+            lastStatsSigRef.current = sig
+            loadTree(selectedRef.current)
+          }
+        } catch {
+          // background refresh must never disturb the page with an error banner
+        }
+      }
+      const timer = setInterval(tick, 4000)
+      const onVisibility = () => {
+        if (typeof document !== 'undefined' && !document.hidden) tick()
+      }
+      if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onVisibility)
+      return () => {
+        stopped = true
+        clearInterval(timer)
+        if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVisibility)
+      }
     }, [])
 
     React.useEffect(() => {
@@ -561,14 +720,50 @@ export function apply(ctx) {
       else setModelChoice('')
     }, [overview?.config?.compileProvider, overview?.config?.compileModel])
 
+    // P2: settle the palace on the first *successful* overview — and only then.
+    // A failed overview leaves both latches clear, so the next poll settles
+    // normally instead of permanently falling back to the empty user palace.
     React.useEffect(() => {
+      const decision = settleOnOverview(
+        { userLocked: userLockedRef.current, autoSettled: autoSettledRef.current },
+        overview?.palaces,
+        readStoredPalace(),
+      )
+      if (!decision.settled) return
+      autoSettledRef.current = true
+      setPalaceId((prev) => (prev === decision.palaceId ? prev : decision.palaceId))
+      setTreeArmed(true)
+    }, [overview])
+
+    // A failed overview must not freeze the panel on the loading placeholder: arm
+    // the tree with the current palace, without consuming the settlement latches.
+    React.useEffect(() => {
+      if (!error) return
+      setTreeArmed(true)
+    }, [error])
+
+    React.useEffect(() => {
+      if (!treeArmed) return
+      // "Search all palaces" is a search scope, not a palace: no tree to load.
+      if (palaceId === ALL_PALACES) {
+        setTree(null)
+        return
+      }
       setTree(null)
       loadTree(palaceId)
-    }, [palaceId])
+    }, [palaceId, treeArmed])
 
     function changePalace(id) {
       if (id === palaceId) return
+      if (busy) return
       if (dirty && !window.confirm(t('discard'))) return
+      // An explicit pick ends auto-selection for good: a later overview poll must
+      // not move the user somewhere else.
+      userLockedRef.current = true
+      setTreeArmed(true)
+      // Remember only real palaces; the "all" scope is a transient search mode.
+      writeStoredPalace(id)
+      invalidatePalaceAsync()
       setPalaceId(id)
       setDoc(null)
       setDirty(false)
@@ -578,71 +773,119 @@ export function apply(ctx) {
     }
 
     async function openDoc(palace, address, { skipDirtyGuard = false } = {}) {
+      if (busy) return
       if (!skipDirtyGuard && dirty && !window.confirm(t('discard'))) return
       setError('')
       clearPanel()
+      const seq = ++openSeqRef.current
       try {
         const value = await api('open', { palace, address })
-        setDoc({ ...value, localAddress: address })
+        if (seq !== openSeqRef.current) return
+        // Prefer the canonical address returned by the server over the raw input.
+        const canonical = String(value.address || '').replace(/^(user|work):/, '')
+        const localAddress = value.kind === 'drawer'
+          ? String(value.meta?.id || canonical.split('/').pop() || address)
+          : canonical
+        setDoc({ ...value, localAddress })
         setDraft(value.content || '')
         setDirty(false)
         setNotice(null)
         if (palace !== selectedRef.current) {
+          userLockedRef.current = true
+          setTreeArmed(true)
+          invalidatePalaceAsync()
+          writeStoredPalace(palace)
           setPalaceId(palace)
         }
       } catch (e) {
+        if (seq !== openSeqRef.current) return
         fail(e)
       }
     }
 
     async function savePage() {
       if (!doc || !doc.editable) return
+      const savedDoc = doc
+      // The palace that actually owns this page: with the "all palaces" search
+      // scope active, palaceId is a pseudo id and must never reach savePage.
+      const targetPalace = saveTargetPalace(savedDoc, palaceId)
+      const content = draft
       setBusy(true)
       setError('')
       clearPanel()
       try {
         const value = await api('savePage', {
-          palace: palaceId,
-          address: doc.localAddress,
-          content: draft,
-          expectedHash: doc.hash,
+          palace: targetPalace,
+          address: savedDoc.localAddress,
+          content,
+          expectedHash: savedDoc.hash,
         })
-        setDoc({ ...doc, content: draft, hash: value.hash })
-        setDirty(false)
+        if (
+          selectedRef.current !== targetPalace ||
+          !docRef.current ||
+          docRef.current.localAddress !== savedDoc.localAddress
+        ) {
+          return
+        }
+        const stillSame = draftRef.current === content
+        setDoc((prev) =>
+          prev && prev.localAddress === savedDoc.localAddress ? { ...prev, content, hash: value.hash } : prev,
+        )
+        setDirty(!stillSame)
         setNotice({ text: t('saved'), place: 'doc' })
-        await loadTree(palaceId)
+        await loadTree(targetPalace)
         await refreshOverview()
       } catch (e) {
-        fail(e)
+        if (selectedRef.current === targetPalace) fail(e)
       } finally {
         setBusy(false)
       }
     }
 
     async function doSearch() {
-      const q = query.trim()
-      if (!q) {
-        setResults(null)
-        return
-      }
       setError('')
       clearPanel()
+      // Spec E: an empty keyword is a user gesture too — answer it instead of
+      // silently returning (a silent no-op reads as "the button is broken").
+      // `planSearch` owns that decision so the behaviour is unit-tested.
+      const plan = planSearch(query, palaceId)
+      if (plan.kind === 'empty') {
+        searchSeqRef.current += 1
+        setResults(null)
+        setFeedback(t(plan.hint))
+        return
+      }
+      setSearchedQuery(plan.query)
+      setSearchedPalace(plan.palace)
+      const seq = ++searchSeqRef.current
       try {
-        const value = await api('search', { palace: palaceId, query: q })
+        // palaceId may be the ALL_PALACES scope: the backend searches every
+        // existing palace when the value is empty or 'all' (api.js search).
+        const value = await api('search', { palace: plan.palace, query: plan.query })
+        if (seq !== searchSeqRef.current) return
         setResults(value.hits || [])
       } catch (e) {
+        if (seq !== searchSeqRef.current) return
         fail(e)
       }
     }
 
     async function doCompile() {
-      if (compileActive) return
+      if (compileActiveRef.current || compileActive) return
+      if (palaceId === ALL_PALACES) {
+        setFeedback(t('searchAllCompileHint'))
+        return
+      }
       const pendingNow = current?.status?.pending || 0
       if (pendingNow === 0) return
       setError('')
       clearPanel()
+      if (compileUiTimerRef.current) {
+        clearTimeout(compileUiTimerRef.current)
+        compileUiTimerRef.current = null
+      }
       const token = ++compilePollRef.current
-      setCompileActive(true)
+      updateCompileActive(true)
       setCompileView({ active: true, lines: [t('compiling')], live: '' })
       const waitMs = Math.max(
         120000,
@@ -653,7 +896,7 @@ export function apply(ctx) {
       compileUiTimerRef.current = setTimeout(() => {
         compileUiTimerRef.current = null
         compilePollRef.current += 1
-        setCompileActive(false)
+        updateCompileActive(false)
         setCompileView((prev) =>
           prev
             ? { ...prev, active: false, lines: [...(prev.lines || []), t('compileTimeout')], live: '' }
@@ -668,7 +911,7 @@ export function apply(ctx) {
             clearTimeout(compileUiTimerRef.current)
             compileUiTimerRef.current = null
           }
-          setCompileActive(false)
+          updateCompileActive(false)
           setCompileView(null)
           setFeedback(t('compileEmpty'))
           return
@@ -676,12 +919,14 @@ export function apply(ctx) {
         const baseline = value.status?.lastCompileAt || ''
         const baselineStart = value.status?.lastStartAt || ''
         let attempts = 0
+        let consecutiveErrors = 0
         const poll = async () => {
           if (token !== compilePollRef.current) return
           attempts += 1
           try {
             const st = await api('compileStatus', { palace: palaceId })
             if (token !== compilePollRef.current) return
+            consecutiveErrors = 0
             setCompileView({
               active: Boolean(st.inFlight || st.queued),
               lines: (st.progress || []).map((p) => p.text),
@@ -689,35 +934,54 @@ export function apply(ctx) {
             })
             const changed = Boolean(st.lastCompileAt) && st.lastCompileAt !== baseline
             const started = Boolean(st.lastStartAt) && st.lastStartAt !== baselineStart
-            const done = !st.inFlight && started && (Boolean(st.lastError) || (st.pending === 0 && changed))
+            const done = !st.inFlight && !st.queued && started && (Boolean(st.lastError) || (st.pending === 0 && changed))
             if (done) {
               if (compileUiTimerRef.current) {
                 clearTimeout(compileUiTimerRef.current)
                 compileUiTimerRef.current = null
               }
-              setCompileActive(false)
+              updateCompileActive(false)
               setCompileView((prev) => ({ ...(prev || { lines: [], live: '' }), active: false }))
               await refreshOverview()
               await loadTree(selectedRef.current)
               return
             }
             if (attempts > 5000) {
-              setCompileActive(false)
+              if (compileUiTimerRef.current) {
+                clearTimeout(compileUiTimerRef.current)
+                compileUiTimerRef.current = null
+              }
+              updateCompileActive(false)
               setCompileView((prev) => ({ ...(prev || { lines: [], live: '' }), active: false }))
               return
             }
             setTimeout(poll, 350)
           } catch (err) {
-            if (token === compilePollRef.current) fail(err)
+            if (token !== compilePollRef.current) return
+            // Tolerate transient network errors, but never leave the compile
+            // button locked forever: give up after a few consecutive failures.
+            consecutiveErrors += 1
+            if (consecutiveErrors >= 5) {
+              if (compileUiTimerRef.current) {
+                clearTimeout(compileUiTimerRef.current)
+                compileUiTimerRef.current = null
+              }
+              updateCompileActive(false)
+              setCompileView((prev) => ({ ...(prev || { lines: [], live: '' }), active: false }))
+              fail(err)
+              return
+            }
+            setTimeout(poll, 400 * consecutiveErrors)
           }
         }
         setTimeout(poll, 80)
       } catch (e) {
+        if (token !== compilePollRef.current) return
         if (compileUiTimerRef.current) {
           clearTimeout(compileUiTimerRef.current)
           compileUiTimerRef.current = null
         }
-        setCompileActive(false)
+        updateCompileActive(false)
         fail(e)
         setCompileView(null)
       }
@@ -726,10 +990,13 @@ export function apply(ctx) {
     async function doLint() {
       setError('')
       clearPanel()
+      const seq = ++lintSeqRef.current
       try {
         const value = await api('lint', { palace: palaceId })
+        if (seq !== lintSeqRef.current) return
         setIssues(value.issues || [])
       } catch (e) {
+        if (seq !== lintSeqRef.current) return
         fail(e)
       }
     }
@@ -763,12 +1030,24 @@ export function apply(ctx) {
               ? { compileProvider: modelChoice.slice(0, idx), compileModel: modelChoice.slice(idx + 1) }
               : { compileProvider: '', compileModel: modelChoice }
         }
-        const budget = Number(budgetDraft)
-        if (Number.isFinite(budget) && budget >= 200) patch.recallBudgetChars = Math.floor(budget)
-        const idleAfter = Number(idleAfterDraft)
-        if (Number.isFinite(idleAfter) && idleAfter >= 0) patch.idleCompileDelayMs = Math.floor(idleAfter * 60000)
-        const idleInterval = Number(idleIntervalDraft)
-        if (Number.isFinite(idleInterval) && idleInterval >= 1) patch.idleCompileIntervalMs = Math.floor(idleInterval * 60000)
+        const budget = budgetDraft.trim() === '' ? NaN : Number(budgetDraft)
+        if (!Number.isFinite(budget) || budget < 200 || budget > 100000) {
+          setError(t('invalidBudget'))
+          return
+        }
+        const idleAfter = idleAfterDraft.trim() === '' ? NaN : Number(idleAfterDraft)
+        if (!Number.isFinite(idleAfter) || idleAfter < 0 || idleAfter * 60000 > 2592000000) {
+          setError(t('invalidIdleAfter'))
+          return
+        }
+        const idleInterval = idleIntervalDraft.trim() === '' ? NaN : Number(idleIntervalDraft)
+        if (!Number.isFinite(idleInterval) || idleInterval < 1 || idleInterval * 60000 > 86400000) {
+          setError(t('invalidIdleInterval'))
+          return
+        }
+        patch.recallBudgetChars = Math.floor(budget)
+        patch.idleCompileDelayMs = Math.floor(idleAfter * 60000)
+        patch.idleCompileIntervalMs = Math.floor(idleInterval * 60000)
         await api('updateConfig', { patch })
         setNotice({ text: t('configSaved'), place: 'config' })
         await refreshOverview()
@@ -779,8 +1058,22 @@ export function apply(ctx) {
 
     const palaces = overview?.palaces || []
     const current = palaces.find((p) => p.id === palaceId) || null
+    const scopeIsAll = palaceId === ALL_PALACES
+    // Spec D: tell "this palace is empty" apart from "the keyword missed".
+    const scopeEmpty = scopeIsAll
+      ? !palaces.some((p) => p.exists && statsHaveContent(p.stats))
+      : !current || !statsHaveContent(current.stats)
     const config = overview?.config || null
     const status = current?.status || null
+    const compileDisabled = compileActive || scopeIsAll || (status?.pending || 0) === 0
+    const compileTitle = compileActive
+      ? t('compileBusyHint')
+      : scopeIsAll
+        ? t('searchAllCompileHint')
+        : (status?.pending || 0) === 0
+          ? t('compileEmpty')
+          : undefined
+    const fmtCount = (key, n) => String(t(key)).replace('{n}', String(n))
     const showLastError = Boolean(status?.lastError) && !errorDismissed && !issues && !feedback && !compileView
 
     React.useEffect(() => {
@@ -805,7 +1098,7 @@ export function apply(ctx) {
       return (
         <div>
           <div style={S.inboxZone}>
-            <NodeButton text={`${t('inbox')}（${tree.inbox.length}）`} active={doc?.localAddress === 'inbox'} onClick={() => openDoc(palaceId, 'inbox')} />
+            <NodeButton text={`${t('inbox')} (${tree.inbox.length})`} active={doc?.localAddress === 'inbox'} onClick={() => openDoc(palaceId, 'inbox')} />
           </div>
           {tree.wings.map((w) => (
             <div key={w.slug} style={{ marginBottom: 8 }}>
@@ -867,9 +1160,12 @@ export function apply(ctx) {
             <select style={S.select} value={palaceId} onChange={(e) => changePalace(e.target.value)}>
               {palaces.map((p) => (
                 <option key={p.id} value={p.id}>
-                  {p.kind === 'user' ? '用户宫' : `工作区宫 · ${p.title.replace(/^工作区宫 · /, '')}`}
+                  {p.kind === 'user' ? t('userPalace') : `${t('workPalace')} · ${p.title.replace(/^工作区宫 · /, '')}`}
                 </option>
               ))}
+              {/* Spec B: the pseudo scope doubles as a palace picker entry; it is
+                  never passed to loadTree/open — only to the search API. */}
+              <option value={ALL_PALACES}>{t('searchAllPalaces')}</option>
             </select>
           </div>
           <div style={S.topGroup}>
@@ -894,15 +1190,9 @@ export function apply(ctx) {
           )}
           <button
             type="button"
-            style={compileActive || (status?.pending || 0) === 0 ? { ...S.btnPrimary, ...S.btnDisabled } : S.btnPrimary}
-            disabled={compileActive || (status?.pending || 0) === 0}
-            title={
-              compileActive
-                ? t('compileBusyHint')
-                : (status?.pending || 0) === 0
-                  ? t('compileEmpty')
-                  : undefined
-            }
+            style={compileDisabled ? { ...S.btnPrimary, ...S.btnDisabled } : S.btnPrimary}
+            disabled={compileDisabled}
+            title={compileTitle}
             onClick={doCompile}
           >
             {t('compile')}
@@ -916,37 +1206,62 @@ export function apply(ctx) {
 
         <div style={S.body}>
           <div style={S.side}>
-            {renderTree()}
+            {scopeIsAll ? (
+              <div style={{ ...S.small, padding: 6, lineHeight: '1.6' }}>{t('searchAllHint')}</div>
+            ) : (
+              renderTree()
+            )}
             {current && (
               <div style={{ ...S.small, marginTop: 12, borderTop: `1px solid ${C.border1}`, paddingTop: 8 }}>
                 <div style={S.zoneTitle}>{t('palaceData')}</div>
                 <div>{t('root')}: {current.root}</div>
-                <div>室 {current.stats?.rooms || 0} · 页 {current.stats?.pages || 0} · 抽屉 {current.stats?.drawers || 0} · 廊道 {current.stats?.corridors || 0}</div>
-              </div>
-            )}
-            {results && (
-              <div style={{ marginTop: 12 }}>
-                <div style={S.zoneTitle}>{t('resultsTitle')}</div>
-                {results.length === 0 && <div style={S.small}>{t('noResults')}</div>}
-                {results.map((hit, i) => (
-                  <button
-                    key={`${hit.palaceId}-${hit.type}-${hit.address}-${i}`}
-                    type="button"
-                    style={S.searchResult}
-                    onClick={() => openDoc(hit.palaceId, hit.address)}
-                  >
-                    <div style={{ fontWeight: 600 }}>{hit.title}</div>
-                    <div style={S.small}>
-                      [{hit.type}] {hit.palaceKind}:{hit.address}
-                    </div>
-                    {hit.snippet && <div style={S.small}>{hit.snippet}</div>}
-                  </button>
-                ))}
+                <div>{t('rooms')} {current.stats?.rooms || 0} · {t('pages')} {current.stats?.pages || 0} · {t('drawers')} {current.stats?.drawers || 0} · {t('corridors')} {current.stats?.corridors || 0}</div>
               </div>
             )}
           </div>
 
           <div style={S.main}>
+            {/* Spec C: results sit at the top of the wide main column (always in
+                view); the old spot under the tree scrolled out of the 280px rail. */}
+            {results && (
+              <div style={S.resultsBox}>
+                <div style={S.resultsHead}>
+                  <span style={S.resultsCount}>{fmtCount('resultsTitleCount', results.length)}</span>
+                  <span style={S.resultsScope}>
+                    「{searchedQuery}」 · {searchedPalace === ALL_PALACES
+                      ? t('searchAllPalaces')
+                      : palaces.find((p) => p.id === searchedPalace)?.title || searchedPalace}
+                  </span>
+                  <button
+                    type="button"
+                    style={S.btn}
+                    onClick={() => {
+                      setResults(null)
+                    }}
+                  >
+                    {t('close')}
+                  </button>
+                </div>
+                {results.length === 0 ? (
+                  <div style={S.small}>{scopeEmpty ? t('noResultsEmptyPalace') : t('noResults')}</div>
+                ) : (
+                  results.map((hit, i) => (
+                    <button
+                      key={`${hit.palaceId}-${hit.type}-${hit.address}-${i}`}
+                      type="button"
+                      style={S.searchResult}
+                      onClick={() => openDoc(hit.palaceId, hit.address)}
+                    >
+                      <div style={{ fontWeight: 600 }}>{hit.title}</div>
+                      <div style={S.small}>
+                        [{hit.type}] {hit.palaceKind}:{hit.address}
+                      </div>
+                      {hit.snippet && <div style={S.small}>{hit.snippet}</div>}
+                    </button>
+                  ))
+                )}
+              </div>
+            )}
             {(issues || feedback || compileView || showLastError) && (
               <div style={{ borderBottom: `1px solid ${C.border1}`, padding: '8px 16px', maxHeight: 180, overflow: 'auto' }}>
                 {issues && <div style={S.zoneTitle}>{t('issues')}</div>}
@@ -985,7 +1300,7 @@ export function apply(ctx) {
             ) : (
               <>
                 <div style={S.docHead}>
-                  <span style={S.badge}>{kindLabel(doc.kind)}</span>
+                  <span style={S.badge}>{kindLabel(doc.kind, t)}</span>
                   <span style={S.docAddr}>
                     {doc.address}
                     {doc.editable ? ` · ${t('editable')}` : ` · ${t('readonly')}`}
@@ -1005,6 +1320,7 @@ export function apply(ctx) {
                     <textarea
                       style={S.textarea}
                       value={draft}
+                      disabled={busy}
                       onChange={(e) => {
                         setDraft(e.target.value)
                         setDirty(e.target.value !== (doc.content || ''))
@@ -1039,6 +1355,12 @@ export function apply(ctx) {
                 <label style={S.toggle}>
                   <input type="checkbox" checked={Boolean(config.idleCompileEnabled)} onChange={() => toggle('idleCompileEnabled')} /> {t('toggleIdle')}
                 </label>
+                {typeof config.userProfileEnabled === 'boolean' && (
+                  <label style={S.toggle} title={t('userProfileHint')}>
+                    <input type="checkbox" checked={config.userProfileEnabled} onChange={() => toggle('userProfileEnabled')} /> {t('toggleUserProfile')}
+                  </label>
+                )}
+                <span style={S.small} title={t('captureHint')}>ⓘ {t('captureHint')}</span>
               </div>
               <span style={S.footerGrow} />
             </div>
@@ -1061,7 +1383,7 @@ export function apply(ctx) {
                     <optgroup key={g.id} label={g.name || g.id}>
                       {(g.models || []).map((m) => (
                         <option key={`${g.id}:${m.id}`} value={`${g.id}\u0000${m.id}`}>
-                          {m.name && m.name !== m.id ? `${m.name}（${m.id}）` : m.id}
+                          {m.name && m.name !== m.id ? `${m.name} (${m.id})` : m.id}
                         </option>
                       ))}
                     </optgroup>
@@ -1075,6 +1397,9 @@ export function apply(ctx) {
               <span style={S.fieldGroup} title={t('recallBudgetTitle')}>
                 <span style={S.fieldLabel}>{t('recallBudget')}</span>
                 <input
+                  type="number"
+                  min={200}
+                  max={100000}
                   style={S.numInput}
                   value={budgetDraft}
                   onChange={(e) => setBudgetDraft(e.target.value)}
@@ -1083,6 +1408,9 @@ export function apply(ctx) {
               <span style={S.fieldGroup} title={t('idleAfterMinTitle')}>
                 <span style={S.fieldLabel}>{t('idleAfterMin')}</span>
                 <input
+                  type="number"
+                  min={0}
+                  max={43200}
                   style={S.numInput}
                   value={idleAfterDraft}
                   onChange={(e) => setIdleAfterDraft(e.target.value)}
@@ -1091,6 +1419,9 @@ export function apply(ctx) {
               <span style={S.fieldGroup} title={t('idleIntervalMinTitle')}>
                 <span style={S.fieldLabel}>{t('idleIntervalMin')}</span>
                 <input
+                  type="number"
+                  min={1}
+                  max={1440}
                   style={S.numInput}
                   value={idleIntervalDraft}
                   onChange={(e) => setIdleIntervalDraft(e.target.value)}

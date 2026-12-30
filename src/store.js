@@ -5,6 +5,7 @@ import {
   exists,
   isDir,
   readText,
+  readHeadText,
   writeTextAtomic,
   removeFile,
   listDirs,
@@ -17,6 +18,7 @@ import {
   serializeMarkdown,
   asArray,
   safeFileStamp,
+  badRequest,
 } from './util.js'
 import { SCHEMA_TEMPLATE } from './schema.js'
 import { normalizeRoomRef } from './address.js'
@@ -52,12 +54,33 @@ function mergeMeta(meta, patch) {
   return out
 }
 
+function assertNoDoubleLink(value, label) {
+  if (/\[\[|\]\]/.test(String(value ?? ''))) {
+    throw badRequest(`${label}不得包含 [[ 或 ]]（本插件以宫殿位置代替双链）`)
+  }
+}
+
+function assertMetaClean(patch) {
+  if (typeof patch.title === 'string') assertNoDoubleLink(patch.title, '标题')
+  if (typeof patch.summary === 'string') assertNoDoubleLink(patch.summary, '摘要')
+  if (Array.isArray(patch.keywords)) assertNoDoubleLink(patch.keywords.join('\n'), '关键词')
+  if (Array.isArray(patch.cues)) assertNoDoubleLink(patch.cues.join('\n'), '引路句')
+  if (Array.isArray(patch.notes)) assertNoDoubleLink(patch.notes.join('\n'), '引路句')
+}
+
+const MAX_CACHE_ENTRIES = 1024
+
 export class PalaceStore {
   constructor({ root, kind, id, title }) {
     this.root = path.resolve(root)
     this.kind = kind
     this.id = id
     this.title = title || (kind === 'user' ? '用户宫' : '工作区宫')
+    this._fileCache = new Map() // file → { mtimeMs, size, raw, data, body }
+    this._fmCache = new Map() // file → { mtimeMs, size, data } (frontmatter only)
+    this._drawerIndex = null // id → { where, wing?, room?, file }
+    this._doorsDirty = false
+    this._batchDepth = 0
   }
 
   abs(rel) {
@@ -68,11 +91,77 @@ export class PalaceStore {
     return isDir(this.root)
   }
 
+  // ── cached reads ─────────────────────────────────────────────────────────
+
+  _stat(file) {
+    try {
+      const st = fs.statSync(file)
+      return { mtimeMs: st.mtimeMs, size: st.size }
+    } catch {
+      return null
+    }
+  }
+
+  _readParsed(file) {
+    const st = this._stat(file)
+    if (!st) return null
+    const cached = this._fileCache.get(file)
+    if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) return cached
+    const raw = readText(file)
+    let parsed
+    try {
+      parsed = parseMarkdown(raw)
+    } catch {
+      parsed = { data: {}, body: raw }
+    }
+    const entry = { mtimeMs: st.mtimeMs, size: st.size, raw, data: parsed.data, body: parsed.body }
+    if (this._fileCache.size >= MAX_CACHE_ENTRIES) {
+      const oldest = this._fileCache.keys().next().value
+      if (oldest !== undefined) this._fileCache.delete(oldest)
+    }
+    this._fileCache.set(file, entry)
+    return entry
+  }
+
+  _readFrontmatter(file) {
+    const st = this._stat(file)
+    if (!st) return null
+    const cached = this._fmCache.get(file)
+    if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) return cached.data
+    const head = readHeadText(file)
+    let data = {}
+    let ok = true
+    try {
+      if (head.startsWith('---')) {
+        const closed = /^---\r?\n[\s\S]*?\r?\n---(?:\r?\n|$)/.test(head)
+        if (closed) data = parseMarkdown(head).data
+        else data = parseMarkdown(readText(file)).data
+      }
+    } catch {
+      data = {}
+      ok = false
+    }
+    if (ok) {
+      if (this._fmCache.size >= MAX_CACHE_ENTRIES) {
+        const oldest = this._fmCache.keys().next().value
+        if (oldest !== undefined) this._fmCache.delete(oldest)
+      }
+      this._fmCache.set(file, { mtimeMs: st.mtimeMs, size: st.size, data })
+    }
+    return data
+  }
+
+  _forgetFile(file) {
+    this._fileCache.delete(file)
+    this._fmCache.delete(file)
+  }
+
   init() {
     ensureDir(this.root)
     for (const rel of ['inbox/drawers', 'wings', 'corridors', 'log', 'history']) {
       ensureDir(this.abs(rel))
     }
+    this._ensureGitignore()
     if (!exists(this.abs('SCHEMA.md'))) writeTextAtomic(this.abs('SCHEMA.md'), SCHEMA_TEMPLATE)
     if (!exists(this.abs('inbox/_room.md'))) {
       writeTextAtomic(
@@ -87,6 +176,14 @@ export class PalaceStore {
     return this
   }
 
+  /** Keep captured raw memories and tool arguments out of a host git repository. */
+  _ensureGitignore() {
+    const file = this.abs('.gitignore')
+    if (exists(file)) return
+    ensureDir(this.root)
+    writeTextAtomic(file, '*\n!.gitignore\n')
+  }
+
   writeFile(rel, text) {
     writeTextAtomic(this.abs(rel), text)
   }
@@ -98,57 +195,104 @@ export class PalaceStore {
   _readOrInit(rel, defaults) {
     const file = this.abs(rel)
     if (exists(file)) {
-      const { data } = parseMarkdown(readText(file))
+      const data = this._readFrontmatter(file) || {}
       return cleanMeta(data, defaults)
     }
     const data = cleanMeta(defaults, defaults)
     writeTextAtomic(file, serializeMarkdown({ ...data, updated: nowIso() }, ''))
+    this._forgetFile(file)
     return data
   }
 
   _writeDoor(rel, meta, body) {
-    writeTextAtomic(this.abs(rel), serializeMarkdown({ ...meta, updated: nowIso() }, body))
+    const file = this.abs(rel)
+    writeTextAtomic(file, serializeMarkdown({ ...meta, updated: nowIso() }, body))
+    this._forgetFile(file)
   }
 
   // ── drawers ──────────────────────────────────────────────────────────────
 
   listInboxEntries() {
     const dir = this.abs('inbox/drawers')
-    return listFiles(dir, '.md').map((name) => {
-      const raw = readText(path.join(dir, name))
-      const parsed = parseMarkdown(raw)
-      const id = String(parsed.data.id || name.replace(/\.md$/, ''))
-      return { id, data: parsed.data, body: parsed.body, raw, file: path.join(dir, name) }
-    })
+    const entries = []
+    for (const name of listFiles(dir, '.md')) {
+      const file = path.join(dir, name)
+      const parsed = this._readParsed(file)
+      if (!parsed) continue
+      const id = name.replace(/\.md$/, '')
+      entries.push({ id, data: parsed.data, body: parsed.body, raw: parsed.raw, file })
+    }
+    return entries
   }
 
   listInboxIds() {
-    return this.listInboxEntries().map((entry) => entry.id)
+    const dir = this.abs('inbox/drawers')
+    return listFiles(dir, '.md').map((name) => name.replace(/\.md$/, ''))
   }
 
   drawerExists(id) {
     return Boolean(this.findDrawer(id))
   }
 
-  findDrawer(id) {
-    if (typeof id !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(id)) return null
-    const inboxFile = this.abs(path.join('inbox', 'drawers', `${id}.md`))
-    if (exists(inboxFile)) {
-      const raw = readText(inboxFile)
-      const parsed = parseMarkdown(raw)
-      return { where: 'inbox', id, file: inboxFile, raw, data: parsed.data, body: parsed.body }
+  _indexDrawers() {
+    const index = new Map()
+    const inboxDir = this.abs(path.join('inbox', 'drawers'))
+    for (const name of listFiles(inboxDir, '.md')) {
+      index.set(name.replace(/\.md$/, ''), { where: 'inbox', file: path.join(inboxDir, name) })
     }
     for (const wing of listDirs(this.abs('wings'))) {
       for (const room of listDirs(this.abs(path.join('wings', wing, 'rooms')))) {
-        const file = this.abs(path.join('wings', wing, 'rooms', room, 'drawers', `${id}.md`))
-        if (exists(file)) {
-          const raw = readText(file)
-          const parsed = parseMarkdown(raw)
-          return { where: 'room', wing, room, id, file, raw, data: parsed.data, body: parsed.body }
+        const dir = this.abs(path.join('wings', wing, 'rooms', room, 'drawers'))
+        for (const name of listFiles(dir, '.md')) {
+          const id = name.replace(/\.md$/, '')
+          if (!index.has(id)) index.set(id, { where: 'room', wing, room, file: path.join(dir, name) })
         }
       }
     }
-    return null
+    this._drawerIndex = index
+    return index
+  }
+
+  /** Drop the lazily-built drawer location index (external edits / full rescan). */
+  invalidateDrawerIndex() {
+    this._drawerIndex = null
+  }
+
+  _indexSet(id, loc) {
+    if (this._drawerIndex) {
+      if (loc) this._drawerIndex.set(id, loc)
+      else this._drawerIndex.delete(id)
+    }
+  }
+
+  findDrawer(id) {
+    if (typeof id !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(id)) return null
+    const hadIndex = Boolean(this._drawerIndex)
+    const index = this._drawerIndex || this._indexDrawers()
+    let loc = index.get(id)
+    if (loc && !exists(loc.file)) {
+      // Stale index entry (file removed or moved externally): rebuild once.
+      loc = this._indexDrawers().get(id)
+    } else if (!loc && hadIndex) {
+      // Negative lookup miss on a previously built index: an external writer (or
+      // another PalaceStore instance on the same root) may have added this drawer.
+      loc = this._indexDrawers().get(id)
+    }
+    if (!loc) return null
+    const parsed = this._readParsed(loc.file)
+    if (!parsed) return null
+    const base = { where: loc.where, id, file: loc.file, raw: parsed.raw, data: parsed.data, body: parsed.body }
+    if (loc.where === 'room') return { ...base, wing: loc.wing, room: loc.room }
+    return base
+  }
+
+  /** Compare two drawer files ignoring the bookkeeping `filed_at` timestamp. */
+  _sameDrawerContent(a, b) {
+    const strip = (data) => {
+      const { filed_at: _filedAt, ...rest } = data || {}
+      return rest
+    }
+    return a.body === b.body && JSON.stringify(strip(a.data)) === JSON.stringify(strip(b.data))
   }
 
   writeInboxDrawer({ id, data, body }) {
@@ -159,7 +303,9 @@ export class PalaceStore {
     const file = this.abs(path.join('inbox', 'drawers', `${id}.md`))
     const meta = { ...(data || {}), type: 'drawer', id }
     writeTextAtomic(file, serializeMarkdown(meta, body || ''))
-    this.refreshDoors()
+    this._forgetFile(file)
+    this._indexSet(id, { where: 'inbox', file })
+    this._markDoorsDirty()
     return { created: true, id, file }
   }
 
@@ -178,25 +324,56 @@ export class PalaceStore {
     ensureDir(path.dirname(target))
     const data = { ...src.data, type: 'drawer', id, filed_at: src.data.filed_at || nowIso() }
     if (exists(target)) {
-      // crash recovery: target already written, source leftover
-      removeFile(this.abs(path.join('inbox', 'drawers', `${id}.md`)))
-      this.refreshDoors()
-      return { moved: false, already: true, id, wing, room }
+      // Target already written (crash recovery or duplicate): only drop the inbox
+      // copy when it is the same drawer; different content is a real conflict.
+      const targetParsed = this._readParsed(target)
+      if (targetParsed && this._sameDrawerContent({ data: src.data, body: src.body }, targetParsed)) {
+        removeFile(src.file)
+        this._forgetFile(src.file)
+        this._indexSet(id, { where: 'room', wing, room, file: target })
+        this._markDoorsDirty()
+        return { moved: false, already: true, deduped: true, id, wing, room }
+      }
+      const err = new Error(`抽屉 id 在目标室已存在且内容不同：${id}（${wing}/${room}）`)
+      err.code = 'conflict'
+      err.status = 409
+      throw err
     }
     writeTextAtomic(target, serializeMarkdown(data, src.body))
     removeFile(src.file)
-    this.refreshDoors()
+    this._forgetFile(src.file)
+    this._forgetFile(target)
+    this._indexSet(id, { where: 'room', wing, room, file: target })
+    this._markDoorsDirty()
     return { moved: true, id, wing, room }
   }
 
   _relocateFiledDrawer(src, wing, room) {
     const target = this.abs(path.join('wings', wing, 'rooms', room, 'drawers', `${src.id}.md`))
-    if (exists(target)) return { moved: false, already: true, id: src.id, wing, room }
+    if (exists(target)) {
+      const targetParsed = this._readParsed(target)
+      if (targetParsed && this._sameDrawerContent({ data: src.data, body: src.body }, targetParsed)) {
+        // Same drawer already in the target room: finish the idempotent move by
+        // deleting the duplicate source file.
+        removeFile(src.file)
+        this._forgetFile(src.file)
+        this._indexSet(src.id, { where: 'room', wing, room, file: target })
+        this._markDoorsDirty()
+        return { moved: false, already: true, deduped: true, id: src.id, wing, room }
+      }
+      const err = new Error(`抽屉 id 在目标室已存在且内容不同：${src.id}（${wing}/${room}）`)
+      err.code = 'conflict'
+      err.status = 409
+      throw err
+    }
     ensureDir(path.dirname(target))
     const data = { ...src.data, type: 'drawer', id: src.id, filed_at: src.data.filed_at || nowIso() }
     writeTextAtomic(target, serializeMarkdown(data, src.body))
     removeFile(src.file)
-    this.refreshDoors()
+    this._forgetFile(src.file)
+    this._forgetFile(target)
+    this._indexSet(src.id, { where: 'room', wing, room, file: target })
+    this._markDoorsDirty()
     return { moved: true, id: src.id, wing, room }
   }
 
@@ -221,6 +398,7 @@ export class PalaceStore {
   setPlace({ wing, room = null, title, summary, keywords, cues }) {
     if (!slugOk(wing)) throw new Error('翼 slug 非法')
     if (room !== null && !slugOk(room)) throw new Error('室 slug 非法')
+    assertMetaClean({ title, summary, keywords, cues })
     const wingRel = `wings/${wing}/_wing.md`
     const wingDir = this.abs(path.join('wings', wing))
     const createdWing = !exists(wingDir)
@@ -230,7 +408,7 @@ export class PalaceStore {
     if (room === null) {
       const next = mergeMeta(wingMetaBefore, patch)
       this._writeDoor(wingRel, next, '')
-      this.refreshDoors()
+      this._markDoorsDirty()
       return { address: wing, kind: 'wing', created: createdWing }
     }
     ensureDir(this.abs(path.join('wings', wing, 'rooms', room, 'pages')))
@@ -240,7 +418,7 @@ export class PalaceStore {
     const metaBefore = this._readOrInit(roomRel, { ...ROOM_DOOR_DEFAULTS, title: room })
     const next = mergeMeta(metaBefore, patch)
     this._writeDoor(roomRel, next, '')
-    this.refreshDoors()
+    this._markDoorsDirty()
     return { address: `${wing}/${room}`, kind: 'room', created: createdRoom, createdWing }
   }
 
@@ -260,30 +438,53 @@ export class PalaceStore {
     }
   }
 
+  /** Shared by writePage and savePageRaw: snapshot the previous file then prune. */
+  _snapshotHistory(wing, room, page, limit) {
+    if (!(limit > 0)) return null
+    const file = this.abs(path.join('wings', wing, 'rooms', room, 'pages', `${page}.md`))
+    if (!exists(file)) return null
+    const histDir = this._historyDir(wing, room)
+    ensureDir(histDir)
+    let historyPath = path.join(histDir, `${page}@${safeFileStamp()}.md`)
+    if (exists(historyPath)) {
+      historyPath = path.join(histDir, `${page}@${safeFileStamp()}-${hashText(String(Math.random())).slice(0, 6)}.md`)
+    }
+    writeTextAtomic(historyPath, readText(file))
+    this._pruneHistory(wing, room, page, limit)
+    return historyPath
+  }
+
+  _validateSources(sources) {
+    const sourcesList = asArray(sources).map(String).filter(Boolean)
+    for (const id of sourcesList) {
+      if (!this.drawerExists(id)) {
+        // The location index may be stale after an external file edit; rebuild once.
+        this.invalidateDrawerIndex()
+        if (!this.drawerExists(id)) throw badRequest(`来源抽屉不存在：${id}`)
+      }
+    }
+    return sourcesList
+  }
+
   writePage({ wing, room, page, markdown, title, sources, keywords, status, historyLimit = 10 }) {
-    if (!slugOk(wing) || !slugOk(room) || !slugOk(page)) throw new Error('翼/室/页 slug 非法')
+    if (!slugOk(wing) || !slugOk(room) || !slugOk(page)) throw badRequest('翼/室/页 slug 非法')
     if (!isDir(this.abs(path.join('wings', wing, 'rooms', room)))) {
-      throw new Error(`室不存在：${wing}/${room}（先用 set_place 建室）`)
+      throw badRequest(`室不存在：${wing}/${room}（先用 set_place 建室）`)
     }
     let body = String(markdown ?? '').trim()
-    if (/\[\[|\]\]/.test(body)) throw new Error('页面不得包含 [[ 或 ]]（本插件以宫殿位置代替双链）')
+    if (/\[\[|\]\]/.test(body)) throw badRequest('页面不得包含 [[ 或 ]]（本插件以宫殿位置代替双链）')
     let pageTitle = typeof title === 'string' && title.trim() ? title.trim() : ''
     if (!pageTitle) pageTitle = /^#\s+(.+)$/m.exec(body)?.[1]?.trim() || page
     if (!/^\s*#\s+/.test(body)) body = `# ${pageTitle}\n\n${body}`
-    const sourcesList = asArray(sources).map(String).filter(Boolean)
-    for (const id of sourcesList) {
-      if (!this.drawerExists(id)) throw new Error(`来源抽屉不存在：${id}`)
+    assertNoDoubleLink(pageTitle, '页标题')
+    if (asArray(keywords).some((kw) => /\[\[|\]\]/.test(String(kw)))) {
+      throw badRequest('关键词不得包含 [[ 或 ]]（本插件以宫殿位置代替双链）')
     }
+    const sourcesList = this._validateSources(sources)
     const keywordsList = asArray(keywords).map(String)
     ensureDir(this.abs(path.join('wings', wing, 'rooms', room, 'pages')))
     const file = this.abs(path.join('wings', wing, 'rooms', room, 'pages', `${page}.md`))
-    let historyPath = null
-    if (exists(file) && historyLimit > 0) {
-      const histDir = this._historyDir(wing, room)
-      ensureDir(histDir)
-      historyPath = path.join(histDir, `${page}@${safeFileStamp()}.md`)
-      writeTextAtomic(historyPath, readText(file))
-    }
+    const historyPath = this._snapshotHistory(wing, room, page, historyLimit)
     const data = {
       type: 'page',
       title: pageTitle,
@@ -294,59 +495,96 @@ export class PalaceStore {
     }
     const raw = serializeMarkdown(data, body)
     writeTextAtomic(file, raw)
-    if (historyLimit > 0) this._pruneHistory(wing, room, page, historyLimit)
-    this.refreshDoors()
+    this._forgetFile(file)
+    this._markDoorsDirty()
     return { address: `${wing}/${room}/${page}`, file, history: historyPath, hash: hashText(raw) }
   }
 
-  savePageRaw({ wing, room, page, content, expectedHash }) {
-    if (!slugOk(wing) || !slugOk(room) || !slugOk(page)) throw new Error('翼/室/页 slug 非法')
+  savePageRaw({ wing, room, page, content, expectedHash, historyLimit = 10 }) {
+    if (!slugOk(wing) || !slugOk(room) || !slugOk(page)) throw badRequest('翼/室/页 slug 非法')
     const file = this.abs(path.join('wings', wing, 'rooms', room, 'pages', `${page}.md`))
-    if (!exists(file)) throw new Error('页不存在')
+    if (!exists(file)) throw badRequest('页不存在')
     const current = readText(file)
     if (expectedHash && hashText(current) !== expectedHash) {
       const err = new Error('页已被其他写入改动，请刷新后再保存')
       err.code = 'stale'
+      err.status = 409
       throw err
     }
-    if (/\[\[|\]\]/.test(content)) throw new Error('页面不得包含 [[ 或 ]]（本插件以宫殿位置代替双链）')
-    const { data, body } = parseMarkdown(current)
-    const incoming = parseMarkdown(String(content).trimEnd() + '\n')
-    if (incoming.data.type && incoming.data.type !== 'page') {
-      throw new Error('保存内容必须保持 type: page 的 frontmatter')
+    if (/\[\[|\]\]/.test(content)) throw badRequest('页面不得包含 [[ 或 ]]（本插件以宫殿位置代替双链）')
+    let currentParsed
+    try {
+      currentParsed = parseMarkdown(current)
+    } catch {
+      currentParsed = { data: {}, body: current }
     }
-    const nextData = { ...data, ...incoming.data, type: 'page', updated: nowIso() }
-    if (!nextData.title) nextData.title = page
+    const normalized = String(content).trim() + '\n'
+    if (!/^---\r?\n/.test(normalized)) {
+      throw badRequest('页首必须保留 --- frontmatter 块（含结束分隔线），以免误清空标题与来源')
+    }
+    if (!/^---\r?\n[\s\S]*?\r?\n---(?:\r?\n|$)/.test(normalized)) {
+      throw badRequest('frontmatter 未闭合：请保留结束分隔线 ---')
+    }
+    let incoming
+    try {
+      incoming = parseMarkdown(normalized)
+    } catch (err) {
+      throw badRequest(err?.message ?? String(err))
+    }
+    if (incoming.data.type && incoming.data.type !== 'page') {
+      throw badRequest('保存内容必须保持 type: page 的 frontmatter')
+    }
+    // Replace frontmatter from the edited document (whitelist), never merge stale
+    // keys back: removing a key in the editor must actually remove it.
+    const title = typeof incoming.data.title === 'string' && incoming.data.title.trim()
+      ? incoming.data.title.trim()
+      : String(currentParsed.data.title || page)
+    const sourcesList = this._validateSources(incoming.data.sources)
+    const keywordsList = asArray(incoming.data.keywords).map(String)
+    const status = typeof incoming.data.status === 'string' && incoming.data.status.trim()
+      ? incoming.data.status.trim()
+      : 'active'
+    const nextData = {
+      type: 'page',
+      title,
+      updated: nowIso(),
+      sources: sourcesList,
+      keywords: keywordsList,
+      status,
+    }
+    const historyPath = this._snapshotHistory(wing, room, page, historyLimit)
     const raw = serializeMarkdown(nextData, incoming.body)
     writeTextAtomic(file, raw)
-    this.refreshDoors()
-    return { address: `${wing}/${room}/${page}`, hash: hashText(raw) }
+    this._forgetFile(file)
+    this._markDoorsDirty()
+    return { address: `${wing}/${room}/${page}`, hash: hashText(raw), history: historyPath }
   }
 
   readPage(wing, room, page) {
     const file = this.abs(path.join('wings', wing, 'rooms', room, 'pages', `${page}.md`))
-    if (!exists(file)) return null
-    const raw = readText(file)
-    const { data, body } = parseMarkdown(raw)
-    return { file, raw, data, body }
+    const parsed = this._readParsed(file)
+    if (!parsed) return null
+    return { file, raw: parsed.raw, data: parsed.data, body: parsed.body }
   }
 
   // ── corridors ────────────────────────────────────────────────────────────
 
   listCorridorDocs() {
     const dir = this.abs('corridors')
-    return listFiles(dir, '.md').map((name) => {
+    const docs = []
+    for (const name of listFiles(dir, '.md')) {
       const slug = name.replace(/\.md$/, '')
       const file = path.join(dir, name)
-      const raw = readText(file)
-      const { data, body } = parseMarkdown(raw)
+      const parsed = this._readParsed(file)
+      if (!parsed) continue
+      const { data, body } = parsed
       const rooms = asArray(data.rooms)
         .map((ref) => normalizeRoomRef(ref))
         .filter(Boolean)
-      return {
+      docs.push({
         slug,
         file,
-        raw,
+        raw: parsed.raw,
         data: {
           ...data,
           type: 'corridor',
@@ -355,8 +593,9 @@ export class PalaceStore {
           rooms,
         },
         body,
-      }
-    })
+      })
+    }
+    return docs
   }
 
   existsRoom(wing, room) {
@@ -365,6 +604,7 @@ export class PalaceStore {
 
   putCorridor({ slug, title, summary, rooms, notes = [] }) {
     if (!slugOk(slug)) throw new Error('廊道 slug 非法')
+    assertMetaClean({ title, summary, notes })
     if (!Array.isArray(rooms) || rooms.length < 2) throw new Error('廊道至少需要两间室')
     const refs = rooms.map((ref) => normalizeRoomRef(ref)).filter(Boolean)
     if (refs.length !== rooms.length) throw new Error('廊道 rooms 里有非法室地址')
@@ -378,15 +618,17 @@ export class PalaceStore {
       let roomTitle = room
       const door = this.abs(path.join('wings', wing, 'rooms', room, '_room.md'))
       if (exists(door)) {
-        const { data } = parseMarkdown(readText(door))
+        const data = this._readFrontmatter(door) || {}
         if (data.title) roomTitle = String(data.title)
       }
       lines.push(`${i + 1}. ${ref} — ${roomTitle}`)
       if (noteArr[i]) lines.push(`   - 引路：${noteArr[i]}`)
     }
     const data = { type: 'corridor', title: title || slug, summary: summary || '', updated: nowIso(), rooms: refs }
-    writeTextAtomic(this.abs(path.join('corridors', `${slug}.md`)), serializeMarkdown(data, lines.join('\n') + '\n'))
-    this.refreshDoors()
+    const file = this.abs(path.join('corridors', `${slug}.md`))
+    writeTextAtomic(file, serializeMarkdown(data, lines.join('\n') + '\n'))
+    this._forgetFile(file)
+    this._markDoorsDirty()
     return { address: `corridors/${slug}`, rooms: refs }
   }
 
@@ -394,50 +636,86 @@ export class PalaceStore {
 
   _roomMeta(wing, room) {
     const door = this.abs(path.join('wings', wing, 'rooms', room, '_room.md'))
-    const { data } = parseMarkdown(readText(door))
+    const data = this._readFrontmatter(door) || {}
     return cleanMeta(data, { ...ROOM_DOOR_DEFAULTS, title: room })
   }
 
   _wingMeta(wing) {
     const door = this.abs(path.join('wings', wing, '_wing.md'))
-    const { data } = parseMarkdown(readText(door))
+    const data = this._readFrontmatter(door) || {}
     return cleanMeta(data, { ...WING_DOOR_DEFAULTS, title: wing })
   }
 
   _roomPages(wing, room) {
     const dir = this.abs(path.join('wings', wing, 'rooms', room, 'pages'))
-    return listFiles(dir, '.md').map((name) => {
+    const pages = []
+    for (const name of listFiles(dir, '.md')) {
       const slug = name.replace(/\.md$/, '')
-      const raw = readText(path.join(dir, name))
-      const { data, body } = parseMarkdown(raw)
-      return {
+      const parsed = this._readParsed(path.join(dir, name))
+      if (!parsed) continue
+      pages.push({
+        slug,
+        title: String(parsed.data.title || slug),
+        updated: String(parsed.data.updated || ''),
+        sources: asArray(parsed.data.sources),
+        keywords: asArray(parsed.data.keywords),
+        status: String(parsed.data.status || 'active'),
+        body: parsed.body,
+        raw: parsed.raw,
+      })
+    }
+    return pages
+  }
+
+  _roomPagesLite(wing, room) {
+    const dir = this.abs(path.join('wings', wing, 'rooms', room, 'pages'))
+    const pages = []
+    for (const name of listFiles(dir, '.md')) {
+      const slug = name.replace(/\.md$/, '')
+      const data = this._readFrontmatter(path.join(dir, name)) || {}
+      pages.push({
         slug,
         title: String(data.title || slug),
         updated: String(data.updated || ''),
         sources: asArray(data.sources),
         keywords: asArray(data.keywords),
         status: String(data.status || 'active'),
-        body,
-        raw,
-      }
-    })
+      })
+    }
+    return pages
   }
 
   _roomDrawers(wing, room) {
     const dir = this.abs(path.join('wings', wing, 'rooms', room, 'drawers'))
-    return listFiles(dir, '.md').map((name) => {
-      const raw = readText(path.join(dir, name))
-      const { data, body } = parseMarkdown(raw)
-      return {
-        id: String(data.id || name.replace(/\.md$/, '')),
+    const drawers = []
+    for (const name of listFiles(dir, '.md')) {
+      const parsed = this._readParsed(path.join(dir, name))
+      if (!parsed) continue
+      drawers.push({
+        id: name.replace(/\.md$/, ''),
+        created: String(parsed.data.created || ''),
+        filedAt: String(parsed.data.filed_at || ''),
+        session: String(parsed.data.session || ''),
+        turn: parsed.data.turn,
+        body: parsed.body,
+        raw: parsed.raw,
+      })
+    }
+    return drawers
+  }
+
+  _roomDrawersLite(wing, room) {
+    const dir = this.abs(path.join('wings', wing, 'rooms', room, 'drawers'))
+    const drawers = []
+    for (const name of listFiles(dir, '.md')) {
+      const data = this._readFrontmatter(path.join(dir, name)) || {}
+      drawers.push({
+        id: name.replace(/\.md$/, ''),
         created: String(data.created || ''),
         filedAt: String(data.filed_at || ''),
-        session: String(data.session || ''),
-        turn: data.turn,
-        body,
-        raw,
-      }
-    })
+      })
+    }
+    return drawers
   }
 
   collectDocs({ includeDrawers = false } = {}) {
@@ -529,13 +807,7 @@ export class PalaceStore {
   }
 
   structure() {
-    const inbox = this.listInboxEntries().map((e) => ({
-      id: e.id,
-      created: String(e.data.created || ''),
-      session: String(e.data.session || ''),
-      turn: e.data.turn,
-      origin: String(e.data.origin || 'capture'),
-    }))
+    const inbox = this._inboxLite()
     const corridors = this.listCorridorDocs().map((c) => ({
       slug: c.slug,
       title: c.data.title,
@@ -555,14 +827,14 @@ export class PalaceStore {
           summary: meta.summary,
           keywords: meta.keywords,
           cues: meta.cues,
-          pages: this._roomPages(wing, room).map((p) => ({
+          pages: this._roomPagesLite(wing, room).map((p) => ({
             slug: p.slug,
             title: p.title,
             updated: p.updated,
             sources: p.sources,
             keywords: p.keywords,
           })),
-          drawers: this._roomDrawers(wing, room).map((d) => ({
+          drawers: this._roomDrawersLite(wing, room).map((d) => ({
             id: d.id,
             created: d.created,
             filedAt: d.filedAt,
@@ -581,8 +853,52 @@ export class PalaceStore {
 
   // ── generated doors ──────────────────────────────────────────────────────
 
+  _markDoorsDirty() {
+    this._doorsDirty = true
+    if (this._batchDepth === 0) this.flushDoors()
+  }
+
+  /** Flush a pending door refresh (no-op when clean). */
+  flushDoors() {
+    if (!this._doorsDirty) return
+    try {
+      this.refreshDoors()
+      this._doorsDirty = false
+    } catch (err) {
+      this._doorsDirty = true
+      throw err
+    }
+  }
+
+  /** Group several store writes so their door files are rewritten once. */
+  beginBatch() {
+    this._batchDepth += 1
+  }
+
+  endBatch() {
+    this._batchDepth = Math.max(0, this._batchDepth - 1)
+    if (this._batchDepth === 0) this.flushDoors()
+  }
+
+  _inboxLite() {
+    const dir = this.abs('inbox/drawers')
+    return listFiles(dir, '.md').map((name) => {
+      const data = this._readFrontmatter(path.join(dir, name)) || {}
+      return {
+        id: name.replace(/\.md$/, ''),
+        created: String(data.created || ''),
+        session: String(data.session || ''),
+        turn: data.turn,
+        origin: String(data.origin || 'capture'),
+      }
+    })
+  }
+
   refreshDoors() {
-    if (!this.exists()) return
+    if (!this.exists()) {
+      this._doorsDirty = false
+      return
+    }
     const corridors = this.listCorridorDocs().map((c) => ({
       slug: c.slug,
       title: c.data.title,
@@ -603,8 +919,8 @@ export class PalaceStore {
         rooms.push({
           slug: room,
           meta,
-          pages: this._roomPages(wing, room),
-          drawers: this._roomDrawers(wing, room),
+          pages: this._roomPagesLite(wing, room),
+          drawers: this._roomDrawersLite(wing, room),
         })
       }
       wings.push({ slug: wing, meta: wMeta, rooms })
@@ -681,10 +997,10 @@ export class PalaceStore {
       title: '门厅',
       summary: '待归档的原文抽屉（临时暂存）',
     })
-    const inboxEntries = this.listInboxEntries()
+    const inboxEntries = this._inboxLite()
     const inboxLines = [`# 门厅：${inboxMeta.title}`, '', `> ${inboxMeta.summary}`, '', '## 待归档抽屉']
     if (inboxEntries.length) {
-      for (const e of inboxEntries) inboxLines.push(`- ${e.id}（drawers/${e.id}.md）${e.data.created ? ` — ${e.data.created}` : ''}`)
+      for (const e of inboxEntries) inboxLines.push(`- ${e.id}（drawers/${e.id}.md）${e.created ? ` — ${e.created}` : ''}`)
     } else inboxLines.push('（空）')
     this._writeDoor('inbox/_room.md', inboxMeta, inboxLines.join('\n') + '\n')
 
@@ -732,12 +1048,24 @@ export class PalaceStore {
     for (const e of inbox) registerDrawer(e.id, 'inbox')
     const roomTitles = new Map()
     for (const wing of listDirs(this.abs('wings'))) {
+      const wingDoorFile = this.abs(path.join('wings', wing, '_wing.md'))
+      if (exists(wingDoorFile)) {
+        const wm = this._readFrontmatter(wingDoorFile) || {}
+        const wmText = `${wm.title ?? ''}\n${wm.summary ?? ''}\n${asArray(wm.keywords).join(' ')}`
+        if (/\[\[|\]\]/.test(wmText)) add('error', 'door-double-link', `翼门 ${wing} 元数据含有 [[ 或 ]]`, wing)
+      }
       for (const room of listDirs(this.abs(path.join('wings', wing, 'rooms')))) {
         if (!this.existsRoom(wing, room)) continue
         const meta = this._roomMeta(wing, room)
         const doorFile = this.abs(path.join('wings', wing, 'rooms', room, '_room.md'))
         if (!exists(doorFile)) add('warn', 'room-door-missing', `室 ${wing}/${room} 缺少室门`, `${wing}/${room}`)
-        if (!meta.title) add('warn', 'room-title-missing', `室 ${wing}/${room} 缺少标题`, `${wing}/${room}`)
+        if (exists(doorFile)) {
+          const rawMeta = this._readFrontmatter(doorFile) || {}
+          const rawTitle = typeof rawMeta.title === 'string' ? rawMeta.title.trim() : ''
+          if (!rawTitle) add('warn', 'room-title-missing', `室 ${wing}/${room} 缺少标题`, `${wing}/${room}`)
+          const rmText = `${rawMeta.title ?? ''}\n${rawMeta.summary ?? ''}\n${asArray(rawMeta.keywords).join(' ')}\n${asArray(rawMeta.cues).join(' ')}`
+          if (/\[\[|\]\]/.test(rmText)) add('error', 'door-double-link', `室门 ${wing}/${room} 元数据含有 [[ 或 ]]`, `${wing}/${room}`)
+        }
         if (meta.title) {
           if (!roomTitles.has(meta.title)) roomTitles.set(meta.title, new Set())
           roomTitles.get(meta.title).add(`${wing}/${room}`)
@@ -750,10 +1078,16 @@ export class PalaceStore {
           const addr = `${wing}/${room}/${p.slug}`
           if (!p.sources.length) add('warn', 'page-no-sources', `页 ${addr} 没有 sources`, addr)
           for (const s of p.sources) {
-            if (!this.drawerExists(String(s))) add('error', 'source-missing', `页 ${addr} 的来源抽屉不存在：${s}`, addr)
+            if (!this.drawerExists(String(s))) {
+              this.invalidateDrawerIndex()
+              if (!this.drawerExists(String(s))) {
+                add('error', 'source-missing', `页 ${addr} 的来源抽屉不存在：${s}`, addr)
+              }
+            }
           }
-          if (/\[\[|\]\]/.test(p.body)) add('error', 'double-link', `页 ${addr} 含有 [[双链]] 写法`, addr)
-          if (/\[\[|\]\]/.test(p.raw)) add('error', 'double-link', `页 ${addr} 文件含有 [[ 或 ]]`, addr)
+          if (/\[\[|\]\]/.test(p.body) || /\[\[|\]\]/.test(p.raw)) {
+            add('error', 'double-link', `页 ${addr} 含有 [[ 或 ]]`, addr)
+          }
         }
       }
     }
@@ -761,7 +1095,13 @@ export class PalaceStore {
       if (title && addrs.size > 1) add('warn', 'duplicate-room-title', `多个室使用了相同的标题「${title}」：${[...addrs].join('、')}`)
     }
     for (const c of this.listCorridorDocs()) {
-      if (/\[\[|\]\]/.test(c.body)) add('error', 'double-link', `廊道 corridors/${c.slug} 含有 [[ 或 ]]`, `corridors/${c.slug}`)
+      if (/\[\[|\]\]/.test(c.raw)) add('error', 'double-link', `廊道 corridors/${c.slug} 含有 [[ 或 ]]`, `corridors/${c.slug}`)
+      const rawRooms = asArray(this._readFrontmatter(c.file)?.rooms)
+      for (const ref of rawRooms) {
+        if (!normalizeRoomRef(ref)) {
+          add('error', 'corridor-room-invalid', `廊道 corridors/${c.slug} 含有非法室地址：${ref}`, `corridors/${c.slug}`)
+        }
+      }
       if (c.data.rooms.length < 2) add('error', 'corridor-short', `廊道 corridors/${c.slug} 少于两间室`, `corridors/${c.slug}`)
       for (const ref of c.data.rooms) {
         const [wing, room] = ref.split('/')

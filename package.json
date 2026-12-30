@@ -41,8 +41,13 @@
     }
   },
   "engines": {
-    "dsh": "^0.3.0-rc.4",
+    "dsh": "^0.4.0-rc.1",
     "node": ">=22.16"
+  },
+  "peerDependencies": {
+    "@deepseek-ai/dsh-llm": "^0.4.0-rc.1",
+    "@deepseek-ai/dsh-tools": "^0.4.0-rc.1",
+    "@deepseek-ai/schemastery": "^3.18.1"
   },
   "devDependencies": {
     "esbuild": "^0.25.9"

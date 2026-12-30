@@ -27,11 +27,6 @@ export function apply(ctx, config) {
   ctx.on('session/event', (session, event) => {
     compiler.noteActivity()
     try {
-      recall.observeEvent(session, event)
-    } catch {
-      // ack cleanup must not affect capture
-    }
-    try {
       capture.handle(session, event)
     } catch (err) {
       engine.log('warn', `处理会话事件失败：${err?.message ?? err}`)
@@ -53,6 +48,16 @@ export function apply(ctx, config) {
     name: 'llm-wiki',
     order: 10400,
     text: SYSTEM_PROMPT_TEXT,
+  })
+
+  // Official dynamic-context channel: the host projects this text into its
+  // runtime-context snapshot (deduped when unchanged) instead of writing a
+  // plugin-owned user message into the session log on every recall.
+  ctx.systemPrompt.context({
+    name: 'llm-wiki-recall',
+    order: 300,
+    interpolate: false, // recall text may contain literal {{...}} from memories
+    text: (context) => recall.contextText(context),
   })
 
   ctx.on('agent/status', (payload) => {

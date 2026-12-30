@@ -1,7 +1,9 @@
 # @lmk/dsh-llm-wiki（记忆宫殿 · Wiki）设计稿 v0.2
 
+> **2026-12-24 修订提示**：本设计稿中 §3.3、§3.5、§5、§6、§9.1/§9.2、§11、§12.3 关于召回注入（`<llm-wiki-recall>` 作为 `plugin:llm-wiki` 用户消息 prepend、ack 状态机）以及 Host 自包含打包的描述**已被实现取代**。现状：召回改由宿主 `ctx.systemPrompt.context({ name: 'llm-wiki-recall', order: 300, interpolate: false, text })` 产出 runtime-context 快照（`agent/pre-step` 仅观察并记录最新真实用户消息，不修改 `decision.messages`）；Host 构建把 `@deepseek-ai/*` 标为 external 并通过 `peerDependencies` 声明。§1.2、§12.2 面板部分也已按现状修订（左栏无总图节点、页用纯文本域编辑/`<pre>` 展示、体检结果为纯文本列表）。详见 `README.md` 与 `交付说明.md`。
+>
 > 状态：**已实现并安装验证（v0.1.0，2026-12-18）**；验证记录与未验证项见 §12
-> 目标运行时：DSH 0.3.0-rc.4，web profile
+> 目标运行时：DSH 0.4.0-rc.1，web profile
 > 一句话：一座用纯 Markdown 写成、由 LLM 自动编译、以「翼—廊—室—抽屉」的位置关系取代 `[[双链]]` 的持久记忆宫殿；作为独立插件**替代** `dsh-prime-memory`，分**用户级**与**工作区级**两层。
 
 ---
@@ -48,7 +50,7 @@
   - **同翼**＝同一大领域（弱关联）。
 - **廊道**是一等文件：由馆员在两个知识点确有"顺理成章想到"的关系时才新建，写明「甲室 →（过渡句/引路问题）→ 乙室」；廊道可以跨翼。没有自动反链：甲室的门只列出"从甲出发能走到哪里"，不去改乙室的门。
 - **门**负责引路：每间室的门 `_room.md` 写着「引路」（loci cues：3–5 个"若你在想……，这里放着……"式的线索句）与"通往的廊道"。
-- **页与页之间不放任何链接**；页内对原文的佐证写成裸抽屉 id（如 `（d-20261218-6df7562f-t3）`），由面板把 id 变成可点开的抽屉。
+- **页与页之间不放任何链接**；页内对原文的佐证写成裸抽屉 id（如 `（d-20261218-6df7562f-t3）`），作为来源标识（当前面板以纯文本展示，点击 id 跳转尚未实现）。
 - 门与总图里的清单是**向下导航**（类似目录项：`pages/x.md`、`drawers/d-….md`），不是互链；lint 会禁止生成内容里出现 `[[`。
 
 ### 1.3 本版明确不做
@@ -310,17 +312,17 @@ work:engineering/dsh-plugins →（插件前端把 RPC 根路径写死，于是�
   - `sidebar.panellist` 注册 `id: llm-wiki`、`order: 8`、`label: 记忆宫殿`（中英按 locale）。
   - `main` 注册 `key: llm-wiki` 渲染主页面（prime-memory 的「记忆库」用的就是这对槽位）。
 - **页面结构**：
-  - 顶栏：宫殿选择（用户宫 / 各工作区宫）＋ 搜索框（即时关键词检索）＋ 状态（门厅待编数、上次编译时间与结果、错误提示）＋ 按钮「立即编译」「体检」。底栏：总开关 / 捕获 / 自动编译 / 自动召回、**馆员模型下拉（列出 DSH 已配置的模型，按 provider 分组，另有「自动」与「刷新模型」）**、召回预算、保存配置。
-  - 左栏：树形宫图 —— 总图、翼、廊道、室；展开室见页与抽屉；门厅（待归档）置顶。
-  - 右栏：内容区 —— 点门看引路/清单/廊道；点页看正文（Markdown 文本＋简单渲染）并可**编辑保存**；点抽屉只读原文，显示来源会话/轮次/时间与截断标记。页编辑带"预期内容哈希/修改时间"校验，文件被并发改动时拒写并提示刷新，不静默覆盖。
-  - 体检结果列表：点击跳到对应室/页。
+  - 顶栏：宫殿选择（用户宫 / 各工作区宫）＋ 搜索框（Enter 或点「搜索」按钮触发关键词检索）＋ 状态（门厅待编数、上次编译时间与结果、错误提示）＋ 按钮「立即编译」「体检」。底栏：总开关 / 捕获 / 自动编译 / 自动召回、**馆员模型下拉（列出 DSH 已配置的模型，按 provider 分组，另有「自动」与「刷新模型」）**、召回预算、保存配置。
+  - 左栏：树形宫图 —— 门厅（待归档）置顶，翼、室、页、抽屉与廊道；不含总图节点。
+  - 右栏：内容区 —— 点门看引路/清单/廊道；点页以纯文本域（含 frontmatter）**编辑保存**，只读内容以 `<pre>` 展示（无 Markdown 渲染）；点抽屉只读原文。页编辑带"预期内容哈希"校验，文件被并发改动时拒写并提示刷新，不静默覆盖。
+  - 体检结果列表：纯文本展示，暂不跳转到对应室/页。
 - **不实现**：不读写别的插件 DOM、不引入客户端 UI 私有组件包（按当前 DSH 规范自写控件，样式用 `--dsw-alias-*` 主题变量）；不弹第二套应用根。
 - **Host API**（浏览器同源 `POST`）：
   - 路由前缀 `/llm-wiki/api/`，按现有插件做法用 `ctx.webServer.register` 注册前缀路由（已核实服务存在；`dsh-prime-memory` 用同法），随插件 fiber 释放。
-  - 方法白名单：`overview`（宫列表、计数、状态、开关）、`models`（已配置模型目录：`llm.listProviders` / `llm.listModels`）、`tree`、`open`、`search`、`savePage`（带哈希校验）、`compile`、`lint`、`updateConfig`（字段白名单校验）。
+  - 方法白名单：`overview`（宫列表、计数、状态、开关）、`models`（已配置模型目录：`llm.listProviders` / `llm.listModels`）、`tree`、`open`、`search`、`savePage`（带哈希校验）、`compile`、`compileStatus`、`lint`、`updateConfig`（字段白名单校验）。
   - 读写操作与 `palace_*` 工具共用同一 Host 服务实现（同一操作两入口，遵循 DSH 的 user-actions 规范）；`savePage` 属人工操作，Agent 工具不暴露。
   - **门户子路径安全**：客户端**不写死** `/llm-wiki/...` 根路径；从 DOM 中 `/plugins/` 脚本的 `src` 推导应用根前缀，并保留 `location.search` 里的 token 参数（`dsh-prime-memory` 曾因此 404 / invalid token，这次做进设计而非事后打补丁）。安装后须在 fnOS 门户子路径入口实测。
-  - 路径与输入校验：所有 address、palaceId 只在配置根内解析，拒绝 `..` 与绝对路径；读返回有字符上限；错误以结构化 JSON 返回，面板展示原因。
+  - 路径与输入校验：所有 address、palaceId 只在配置根内解析，拒绝 `..` 与绝对路径；工具读取返回有字符上限（HTTP `open` 返回整篇，页内哈希校验防并发覆盖）；错误以结构化 JSON 返回，面板展示原因。
 - **配置**：高级项在插件行的 Config（cordis.patch.yml）里改；面板底栏的开关/模型/预算走 `configEditor.edit`（无 editor 时回退 `ctx.settings.update`）写 volatile 字段，即时生效。
 - **构建**：`src/client/` React 源码用 esbuild 打成 `lib/client.js`（`window.__ModuleLoader__.load` 形式的懒工厂，id＝包名，`require('react')` 取自宿主模块表）；Host 入口同样打成自包含的 `lib/index.js`（沿用同工作区插件把 schemastery 等内联的做法，避免 link 安装的目录找不到 profile 的 node_modules）。
 - **元数据**：`locale/{zh,en}.json` 的 title/description/detail、`icon.svg`、`docs/DETAIL.md` 按 DSH 插件清单要求写齐。

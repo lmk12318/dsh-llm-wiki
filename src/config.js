@@ -3,6 +3,43 @@ import z from '@deepseek-ai/schemastery'
 export const PLUGIN_NAME = 'llm-wiki'
 export const PKG_NAME = '@lmk/dsh-llm-wiki'
 
+/** Shared numeric constraints used by Config, snapshotConfig and the config API. */
+export const NUMERIC_LIMITS = {
+  captureMaxToolResultChars: { min: 0, max: 200000 },
+  captureMaxToolArgsChars: { min: 0, max: 200000 },
+  compileDebounceMs: { min: 0, max: 3600000 },
+  compileMaxWaitMs: { min: 0, max: 86400000 },
+  compileMinPendingChars: { min: 0, max: 10000000 },
+  compileMaxRounds: { min: 1, max: 100 },
+  compileMaxBatch: { min: 1, max: 100 },
+  compileMaxInputChars: { min: 1000, max: 2000000 },
+  compileTimeoutMs: { min: 1000, max: 600000 },
+  idleCompileDelayMs: { min: 0, max: 2592000000 },
+  idleCompileIntervalMs: { min: 1000, max: 86400000 },
+  recallBudgetChars: { min: 200, max: 100000 },
+  recallMaxRooms: { min: 1, max: 20 },
+  recallMinScore: { min: 0, max: 100 },
+  pageHistoryLimit: { min: 0, max: 100 },
+}
+
+export const DEFAULT_WORKSPACE_DIR_NAME = '.dsh-llm-wiki'
+const WORKSPACE_DIR_NAME_RE = /^\.[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/
+
+/** A workspace palace directory must be a plain hidden directory name under cwd. */
+export function isValidWorkspaceDirName(value) {
+  return typeof value === 'string' && WORKSPACE_DIR_NAME_RE.test(value)
+}
+
+/** Clamp a finite numeric value into its declared range; non-finite falls back to default. */
+export function clampNumber(key, value, fallback) {
+  const limits = NUMERIC_LIMITS[key] || { min: 0, max: Number.MAX_SAFE_INTEGER }
+  let n = NaN
+  if (typeof value === 'number') n = value
+  else if (typeof value === 'string' && value.trim() !== '') n = Number(value)
+  if (!Number.isFinite(n)) return fallback
+  return Math.min(limits.max, Math.max(limits.min, n))
+}
+
 /** Unwrap a schemastery volatile reference (0.2+ runtime wraps fields with .get()). */
 export function readField(holder) {
   let current = holder
@@ -28,8 +65,8 @@ export const Config = z
       .volatile(),
     workspaceDirName: z
       .string()
-      .default('.dsh-llm-wiki')
-      .description('工作区宫目录名（建在每个会话 cwd 下）。')
+      .default(DEFAULT_WORKSPACE_DIR_NAME)
+      .description('工作区宫目录名（建在每个会话 cwd 下，须为隐藏目录名，如 .dsh-llm-wiki；非法值回退默认）。')
       .volatile(),
     captureEnabled: z
       .boolean()
@@ -40,6 +77,11 @@ export const Config = z
       .number()
       .default(8000)
       .description('单条工具结果进入抽屉的字符上限；超出留截断标记。')
+      .volatile(),
+    captureMaxToolArgsChars: z
+      .number()
+      .default(8000)
+      .description('单条工具调用参数进入抽屉的字符上限；超出留截断标记。')
       .volatile(),
     compileEnabled: z
       .boolean()
@@ -121,53 +163,71 @@ export const Config = z
       .default(3)
       .description('单次召回最多注入的室数。')
       .volatile(),
+    recallMinScore: z
+      .number()
+      .default(5)
+      .description('召回触发门槛：综合得分达到此值，或标题/关键词/引路/摘要命中即可注入。')
+      .volatile(),
     pageHistoryLimit: z
       .number()
       .default(10)
       .description('每张页保留的历史快照数；0 表示不留。')
       .volatile(),
+    userProfileEnabled: z
+      .boolean()
+      .default(true)
+      .description('编译工作区宫时自动提炼用户画像写入用户宫（关掉即完全停止跨宫写入，可用于回滚）。')
+      .volatile(),
+    userProfileAddress: z
+      .string()
+      .default('profile/portrait')
+      .description('用户宫画像页地址：翼/室/页；只写两段（如 profile/portrait）时页名取室名。')
+      .volatile(),
   })
   .description('LLM Wiki + 记忆宫殿：纯 Markdown 的持久记忆。')
 
 function str(value, fallback) {
-  return typeof value === 'string' && value !== undefined ? value : fallback
+  return typeof value === 'string' ? value : fallback
 }
 
 function bool(value, fallback) {
   return value === undefined || value === null ? fallback : Boolean(value)
 }
 
-function num(value, fallback, min = 0) {
-  const n = Number(value)
-  if (!Number.isFinite(n) || n < min) return fallback
-  return n
+function num(key, value, fallback) {
+  return clampNumber(key, value, fallback)
 }
 
 /** Fresh snapshot of the effective config (all fields read through volatile refs). */
 export function snapshotConfig(config) {
   const get = (key) => readField(config?.[key])
+  const dirNameRaw = str(get('workspaceDirName'), '')
   return {
     enabled: bool(get('enabled'), true),
     userRoot: str(get('userRoot'), ''),
-    workspaceDirName: str(get('workspaceDirName'), '') || '.dsh-llm-wiki',
+    workspaceDirName: isValidWorkspaceDirName(dirNameRaw) ? dirNameRaw : DEFAULT_WORKSPACE_DIR_NAME,
     captureEnabled: bool(get('captureEnabled'), true),
-    captureMaxToolResultChars: num(get('captureMaxToolResultChars'), 8000, 0),
+    captureMaxToolResultChars: num('captureMaxToolResultChars', get('captureMaxToolResultChars'), 8000),
+    captureMaxToolArgsChars: num('captureMaxToolArgsChars', get('captureMaxToolArgsChars'), 8000),
     compileEnabled: bool(get('compileEnabled'), true),
-    compileDebounceMs: num(get('compileDebounceMs'), 20000, 0),
-    compileMaxWaitMs: num(get('compileMaxWaitMs'), 120000, 0),
-    compileMinPendingChars: num(get('compileMinPendingChars'), 200, 0),
+    compileDebounceMs: num('compileDebounceMs', get('compileDebounceMs'), 20000),
+    compileMaxWaitMs: num('compileMaxWaitMs', get('compileMaxWaitMs'), 120000),
+    compileMinPendingChars: num('compileMinPendingChars', get('compileMinPendingChars'), 200),
     compileModel: str(get('compileModel'), ''),
     compileProvider: str(get('compileProvider'), ''),
-    compileMaxRounds: num(get('compileMaxRounds'), 12, 1),
-    compileMaxBatch: num(get('compileMaxBatch'), 8, 1),
-    compileMaxInputChars: num(get('compileMaxInputChars'), 24000, 1000),
-    compileTimeoutMs: num(get('compileTimeoutMs'), 60000, 1000),
+    compileMaxRounds: num('compileMaxRounds', get('compileMaxRounds'), 12),
+    compileMaxBatch: num('compileMaxBatch', get('compileMaxBatch'), 8),
+    compileMaxInputChars: num('compileMaxInputChars', get('compileMaxInputChars'), 24000),
+    compileTimeoutMs: num('compileTimeoutMs', get('compileTimeoutMs'), 60000),
     idleCompileEnabled: bool(get('idleCompileEnabled'), true),
-    idleCompileDelayMs: num(get('idleCompileDelayMs'), 600000, 0),
-    idleCompileIntervalMs: num(get('idleCompileIntervalMs'), 300000, 1000),
+    idleCompileDelayMs: num('idleCompileDelayMs', get('idleCompileDelayMs'), 600000),
+    idleCompileIntervalMs: num('idleCompileIntervalMs', get('idleCompileIntervalMs'), 300000),
     recallEnabled: bool(get('recallEnabled'), true),
-    recallBudgetChars: num(get('recallBudgetChars'), 3000, 200),
-    recallMaxRooms: num(get('recallMaxRooms'), 3, 1),
-    pageHistoryLimit: num(get('pageHistoryLimit'), 10, 0),
+    recallBudgetChars: num('recallBudgetChars', get('recallBudgetChars'), 3000),
+    recallMaxRooms: num('recallMaxRooms', get('recallMaxRooms'), 3),
+    recallMinScore: num('recallMinScore', get('recallMinScore'), 5),
+    pageHistoryLimit: num('pageHistoryLimit', get('pageHistoryLimit'), 10),
+    userProfileEnabled: bool(get('userProfileEnabled'), true),
+    userProfileAddress: str(get('userProfileAddress'), 'profile/portrait'),
   }
 }

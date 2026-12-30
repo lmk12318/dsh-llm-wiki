@@ -84,4 +84,19 @@ test('client bundle loads via ModuleLoader and registers sidebar + main slots', 
   assert.ok(rendered && typeof rendered === 'object')
   const icon = sidebar.component({ size: 20, active: true })
   assert.ok(icon && typeof icon === 'object')
+
+  // B8 client fixes: stale-response guard, background refresh, compile poll
+  // resilience, config validation, number inputs, and the capture cost hint.
+  for (const marker of [
+    'openSeqRef',
+    'treeSeqRef',
+    'visibilitychange',
+    'consecutiveErrors',
+    '!st.queued',
+    'invalidBudget',
+    'captureHint',
+    'type: "number"',
+  ]) {
+    assert.ok(code.includes(marker), `client bundle should include ${marker}`)
+  }
 })

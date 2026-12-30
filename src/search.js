@@ -15,29 +15,57 @@ export function tokenize(text) {
   return tokens
 }
 
+// Memoize field tokenization so repeated queries do not re-tokenize the whole palace.
+const tokenCache = new Map()
+const TOKEN_CACHE_LIMIT = 4096
+
+function tokenizeCached(text) {
+  const key = String(text)
+  const hit = tokenCache.get(key)
+  if (hit) return hit
+  const tokens = tokenize(key)
+  if (tokenCache.size >= TOKEN_CACHE_LIMIT) tokenCache.clear()
+  tokenCache.set(key, tokens)
+  return tokens
+}
+
+export function clearSearchCache() {
+  tokenCache.clear()
+}
+
 function fieldText(value) {
   if (Array.isArray(value)) return value.join(' ')
   return typeof value === 'string' ? value : value == null ? '' : String(value)
 }
 
 export function scoreDoc(tokens, doc) {
-  if (!tokens || tokens.size === 0) return { score: 0, matched: 0 }
+  if (!tokens || tokens.size === 0) return { score: 0, matched: 0, nonBody: 0 }
   let score = 0
   let matched = 0
+  let nonBody = 0
   for (const [field, weight] of Object.entries(FIELD_WEIGHTS)) {
     const text = fieldText(doc?.[field])
     if (!text) continue
-    const fieldTokens = tokenize(text)
+    const fieldTokens = tokenizeCached(text)
+    let lowerText = null
     let hits = 0
     for (const token of tokens) {
       if (fieldTokens.has(token)) {
         hits += 1
         matched += 1
+      } else if (/^[\u3400-\u9fff]$/.test(token)) {
+        if (lowerText === null) lowerText = String(text).toLowerCase()
+        if (lowerText.includes(token)) {
+          hits += 1
+          matched += 1
+        }
       }
     }
-    score += hits * weight
+    const contribution = hits * weight
+    score += contribution
+    if (field !== 'body') nonBody += contribution
   }
-  return { score, matched }
+  return { score, matched, nonBody }
 }
 
 export function excerpt(text, tokens, maxChars = 600) {
@@ -52,7 +80,7 @@ export function excerpt(text, tokens, maxChars = 600) {
   }
   const start = pos === -1 ? 0 : Math.max(0, pos - 40)
   const head = start > 0 ? '…' : ''
-  const end = Math.min(s.length, start + Math.max(80, maxChars - head.length - 1))
+  const end = Math.min(s.length, start + Math.max(1, maxChars - head.length - 1))
   const tail = end < s.length ? '…' : ''
   return head + s.slice(start, end) + tail
 }

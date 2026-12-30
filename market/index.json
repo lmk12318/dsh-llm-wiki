@@ -26,7 +26,7 @@
             "commit": "b5f347a31e9c0273aba023906d25c8f4ad2e1d16"
           },
           "engines": {
-            "dsh": "^0.3.0-rc.4"
+            "dsh": "^0.4.0-rc.1"
           }
         }
       ]

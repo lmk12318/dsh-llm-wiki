@@ -16,8 +16,11 @@ function sessionOf(exec) {
 function resolvePalaceArg(value) {
   if (value === 'user') return 'user'
   if (value === 'work') return 'work'
-  return 'auto'
+  if (value === undefined || value === null || value === '' || value === 'auto') return 'auto'
+  return null
 }
+
+const INVALID_PALACE_MSG = 'palace 参数无效（只支持 auto、user 或 work）。'
 
 export function registerTools(ctx, engine) {
   ctx.tools.register(
@@ -38,9 +41,11 @@ export function registerTools(ctx, engine) {
         if (!query) return 'query 不能为空。'
         if (tokenize(query).size === 0) return '没有可检索的关键词。'
         const limit = Math.max(1, Math.min(20, Number(args.limit) || 6))
+        const palace = resolvePalaceArg(args.palace)
+        if (!palace) return INVALID_PALACE_MSG
         try {
           const { hits } = engine.searchForSession(session, query, {
-            palace: resolvePalaceArg(args.palace),
+            palace,
             limit,
             includeDrawers: true,
           })
@@ -162,6 +167,7 @@ export function registerTools(ctx, engine) {
         if (content.length > 20000) return 'content 过长（上限 20000 字符）。'
         try {
           const palace = resolvePalaceArg(args.palace)
+          if (!palace) return INVALID_PALACE_MSG
           const r = await engine.saveManualNote({
             session,
             content,
@@ -189,7 +195,9 @@ export function registerTools(ctx, engine) {
         const session = sessionOf(exec)
         if (!session) return '当前没有会话上下文，无法触发编译。'
         try {
+          if (!engine.cfg().enabled) return '记忆宫殿总开关已关闭，无法触发编译。'
           const scope = resolvePalaceArg(args.palace)
+          if (!scope) return INVALID_PALACE_MSG
           const { work, user } = engine.sessionStores(session)
           const stores = []
           if (scope === 'user') stores.push(user)
@@ -234,6 +242,7 @@ export function registerTools(ctx, engine) {
         if (!session) return '当前没有会话上下文，无法体检。'
         try {
           const scope = resolvePalaceArg(args.palace)
+          if (!scope) return INVALID_PALACE_MSG
           const { work, user } = engine.sessionStores(session)
           let stores
           if (scope === 'user') stores = [user]
