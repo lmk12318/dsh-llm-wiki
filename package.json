@@ -1,7 +1,6 @@
 {
   "name": "@lmk/dsh-llm-wiki",
   "version": "0.1.0",
-  "private": true,
   "description": "LLM Wiki × 记忆宫殿：纯 Markdown 的持久智能体记忆插件。翼—廊—室—抽屉的位置关系取代 [[双链]]；自动捕获原文抽屉、馆员异步编译知识页、每条新用户输入首步自动召回；含 Web 面板。",
   "license": "MIT",
   "type": "module",

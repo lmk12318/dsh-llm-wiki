@@ -74,12 +74,12 @@ node --test test/*.test.mjs
 - 构建需要 esbuild（本目录 devDependency，已正规安装，不再依赖 sibling 插件的软链）。
 - Host 构建把 `@deepseek-ai/*` 标为 external，并在 `package.json` 的 `peerDependencies` 声明 `@deepseek-ai/dsh-llm`、`@deepseek-ai/dsh-tools`、`@deepseek-ai/schemastery`，与宿主共用同一份模块实例。
 - 宿主依赖位置按优先级解析：`DSH_INSTALL_DIR` → profile `node_modules` → 本目录 `node_modules` / require 解析；找不到会明确报错并提示设置 `DSH_INSTALL_DIR`。
-- 本包定位为**本地私有 link 插件**（`package.json` 保留 `"private": true`）；`market/index.json` 只是历史市场索引草稿，不在 `files` 发布清单内，也不参与运行时加载。
+- 本包面向 **DSH 插件市场**发布：精选列表条目为 `awesome-dsh-plugin` 仓库的 `data/plugins/lmk12318__dsh-llm-wiki.yml`（category: `memory`），市场条目指向本仓库的 GitHub 源；未发布 npm。`market/index.json` 只是历史市场索引草稿，不在 `files` 发布清单内，也不参与运行时加载。
 
 ## 开发与精度说明
 
 - 目标运行时：DSH 0.4.0-rc.1（web profile）。`engines.dsh` 为 `^0.4.0-rc.1`。
-- 验证状态（2026-12-25，全量走查修复后）：`node build.mjs && node --test test/*.test.mjs` **47/47 通过**（覆盖 dispose 工具批次中止、重入加锁防护、ALS 锁上下文与定时器隔离、抽屉地址回读与极小预算/kickoff 截断，以及 R9 回归：按字符预算装箱与收尾轮、open 结果截断对齐、外部新增抽屉索引重扫、门清单/文件系统路径兼容、异常 frontmatter 400、userRoot 校验、捕获失败重试、lint 扩展）；`lib/index.js` 约 187 KB（191767 字节；宿主包 external，不再内联 `BlockAssembler`/schemastery）；召回已改为宿主 runtime-context 通道（`ctx.systemPrompt.context`，`interpolate:false`，provider 对同一用户消息幂等），单元测试覆盖；**真实浏览器面板渲染与真实会话中 runtime-context 召回快照的目测尚未进行**（见 `交付说明.md`）。`dsh-prime-memory` 已停用并卸载（旧数据保留）。
+- 验证状态（2026-12-30）：`node build.mjs && node --test test/*.test.mjs` **104/104 通过**（覆盖 dispose 工具批次中止、重入加锁防护、ALS 锁上下文与定时器隔离、抽屉地址回读与极小预算/kickoff 截断，以及 R9 回归：按字符预算装箱与收尾轮、open 结果截断对齐、外部新增抽屉索引重扫、门清单/文件系统路径兼容、异常 frontmatter 400、userRoot 校验、捕获失败重试、lint 扩展）；`lib/index.js` 214,692 字节、`lib/client.js` 57,049 字节（宿主包 external，不再内联 `BlockAssembler`/schemastery）；召回已改为宿主 runtime-context 通道（`ctx.systemPrompt.context`，`interpolate:false`，provider 对同一用户消息幂等），单元测试覆盖；**真实浏览器面板渲染与真实会话中 runtime-context 召回快照的目测尚未进行**（见 `交付说明.md`）。`dsh-prime-memory` 已停用并卸载（旧数据保留）。
 - 位置即关系：页内不写 `[[`/`]]`；`palace_lint` 会检查残留。
 - 单主机假设：同一工作区被两个 DSH 进程同时写时不保证跨进程互斥（仅进程内队列锁）。
 - 自动编译会把抽屉原文发送给所配模型服务；可关闭 `compileEnabled` 或指定 `compileModel`。
